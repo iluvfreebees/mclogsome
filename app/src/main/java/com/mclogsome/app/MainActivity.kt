@@ -35,6 +35,8 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -146,6 +148,7 @@ import com.mclogsome.app.editor.evalCurve
 import com.mclogsome.app.editor.parseCubeLutDetailed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -961,14 +964,44 @@ private fun ThinSlider(
                                 continue
                             }
                             lastTapMs = now
-                            currentOnChange(valueAt(down.position.x))
-                            down.consume()
+                            // Direction lock: a mostly-vertical drag is a
+                            // panel scroll (release it unconsumed so the
+                            // parent scrollable takes over); a mostly-
+                            // horizontal drag drives the slider. A plain
+                            // tap still jumps to the tapped position.
+                            var totalDx = 0f
+                            var totalDy = 0f
+                            var lastPos = down.position
+                            var decided = false
+                            var horizontal = false
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Main)
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
-                                currentOnChange(valueAt(change.position.x))
-                                change.consume()
-                                if (!change.pressed) break
+                                totalDx += change.position.x - lastPos.x
+                                totalDy += change.position.y - lastPos.y
+                                lastPos = change.position
+                                if (!decided) {
+                                    val adx = abs(totalDx)
+                                    val ady = abs(totalDy)
+                                    if (ady > viewConfiguration.touchSlop && ady > adx) {
+                                        decided = true
+                                        horizontal = false
+                                    } else if (adx > viewConfiguration.touchSlop && adx >= ady) {
+                                        decided = true
+                                        horizontal = true
+                                        currentOnChange(valueAt(change.position.x))
+                                        change.consume()
+                                    }
+                                } else if (horizontal) {
+                                    currentOnChange(valueAt(change.position.x))
+                                    change.consume()
+                                }
+                                if (!change.pressed) {
+                                    if (!decided) {
+                                        currentOnChange(valueAt(change.position.x))
+                                    }
+                                    break
+                                }
                             }
                         }
                     }
@@ -2164,12 +2197,7 @@ private fun HslPanel(
             fontWeight = FontWeight.SemiBold,
             modifier = Modifier.padding(top = 12.dp)
         )
-        Text(
-            text = "Drag inside a wheel: angle picks the tint, distance from centre is intensity. Fine-tune each wheel with its sliders.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 4.dp)
-        )
+
         ColorWheelSection(
             title = "Shadows",
             wheel = colorGrade.shadows,
@@ -2321,6 +2349,8 @@ private fun EditorScreen(
     var exportCodec by remember { mutableStateOf("HEVC 10-bit") }
     var exportQuality by remember { mutableStateOf("Original") }
     var exportResolution by remember { mutableStateOf("Source") }
+    var showOriginal by remember { mutableStateOf(false) }
+    val hapticFeedback = LocalHapticFeedback.current
     var lutData by remember { mutableStateOf<LutData?>(null) }
     var lutError by remember { mutableStateOf<String?>(null) }
 
@@ -2529,17 +2559,32 @@ private fun EditorScreen(
     val panelScroll = rememberScrollState()
     LaunchedEffect(selectedTab) { panelScroll.scrollTo(0) }
     val scrollFraction = (panelScroll.value / 600f).coerceIn(0f, 1f)
-    val targetVideoWeight = if (controlsExpanded) {
+    var handleFraction by remember { mutableStateOf<Float?>(null) }
+    val currentHandleFraction by rememberUpdatedState(handleFraction)
+    val currentControlsExpanded by rememberUpdatedState(controlsExpanded)
+    val currentScrollFraction by rememberUpdatedState(scrollFraction)
+    val targetVideoWeight = handleFraction?.let { dragFraction ->
+        2.4f + (0.55f - 2.4f) * dragFraction
+    } ?: if (controlsExpanded) {
         1.35f + (0.5f - 1.35f) * scrollFraction
     } else {
         2.4f
     }
-    val videoWeight by animateFloatAsState(
+    val animatedVideoWeight by animateFloatAsState(
         targetValue = targetVideoWeight,
         animationSpec = tween(240),
         label = "videoWeight"
     )
+    // While the handle is being dragged the video follows the finger 1:1
+    // (no tween lag); the animation only settles expand/collapse snaps.
+    val videoWeight = handleFraction?.let { dragFraction ->
+        2.4f + (0.55f - 2.4f) * dragFraction
+    } ?: animatedVideoWeight
     LaunchedEffect(videoWeight) {
+        glViewHolder[0]?.requestRender()
+    }
+    LaunchedEffect(showOriginal) {
+        renderer.bypassGrade = showOriginal
         glViewHolder[0]?.requestRender()
     }
 
@@ -2698,6 +2743,26 @@ private fun EditorScreen(
                         modifier = Modifier
                             .size(videoWidth, videoHeight)
                             .background(Color.Black)
+                            .pointerInput(Unit) {
+                                detectTapGestures(
+                                    onPress = {
+                                        // Hold for a full second before the
+                                        // original frame shows (with a haptic
+                                        // thock); quick taps do nothing.
+                                        val releasedEarly = withTimeoutOrNull(1000) {
+                                            tryAwaitRelease()
+                                        }
+                                        if (releasedEarly == null) {
+                                            hapticFeedback.performHapticFeedback(
+                                                HapticFeedbackType.LongPress
+                                            )
+                                            showOriginal = true
+                                            tryAwaitRelease()
+                                            showOriginal = false
+                                        }
+                                    }
+                                )
+                            }
                     ) {
                         AndroidView(
                             factory = { ctx ->
@@ -2712,11 +2777,56 @@ private fun EditorScreen(
                             },
                             modifier = Modifier.fillMaxSize()
                         )
+
                     }
                 }
             }
 
             PlaybackControls(player)
+
+            // Drag handle: drag down to collapse back to the big video,
+            // drag up to bring the controls panel up.
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(28.dp)
+                    .pointerInput(Unit) {
+                        var startFraction = 0f
+                        detectDragGestures(
+                            onDragStart = {
+                                startFraction = when {
+                                    currentHandleFraction != null -> currentHandleFraction!!
+                                    currentControlsExpanded ->
+                                        ((1.05f + 0.85f * currentScrollFraction) / 1.85f)
+                                            .coerceIn(0f, 1f)
+                                    else -> 0f
+                                }
+                                handleFraction = startFraction
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                val current = handleFraction ?: startFraction
+                                handleFraction =
+                                    (current - dragAmount.y / 600f).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = {
+                                val f = handleFraction ?: startFraction
+                                controlsExpanded = f > 0.35f
+                                handleFraction = null
+                            },
+                            onDragCancel = { handleFraction = null }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    Modifier
+                        .width(48.dp)
+                        .height(4.dp)
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f))
+                )
+            }
 
             Row(
                 modifier = Modifier

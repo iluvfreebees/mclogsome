@@ -60,6 +60,10 @@ class GradeRenderer(
     @Volatile
     var cropFit: Float = 0f
 
+    /** When true, the shader outputs the untouched decoded frame. */
+    @Volatile
+    var bypassGrade: Boolean = false
+
     /** Color-grading wheel tints (RGB, premultiplied by saturation 0..1). */
     @Volatile
     var tintShadow = FloatArray(3)
@@ -315,6 +319,7 @@ class GradeRenderer(
         uniform1f("uCropZoom", cropZoom)
         uniform2f("uCropPan", cropPanX, cropPanY)
         uniform1f("uCropFit", cropFit)
+        uniform1f("uBypass", if (bypassGrade) 1f else 0f)
         uniform1f("uImgAspect", imageAspect)
         uniform1f("uBoxAspect", if (boxHeight > 0) boxWidth.toFloat() / boxHeight else 1f)
         uniformArray1f("uHslHue", hslHue)
@@ -533,6 +538,7 @@ class GradeRenderer(
             uniform float uCropZoom;
             uniform vec2 uCropPan;
             uniform float uCropFit;
+            uniform float uBypass;
             uniform float uImgAspect;
             uniform float uBoxAspect;
             uniform float uLutIntensity;
@@ -668,6 +674,10 @@ class GradeRenderer(
 
         private fun fragmentMainBody(): String = """
             void main() {
+                if (uBypass > 0.5) {
+                    outColor = vec4(sampleVideo(vUv), 1.0);
+                    return;
+                }
                 vec2 baseUv = cropUv(vUv);
                 vec3 color = sampleVideo(baseUv);
                 if (uChroma > 0.5) {
