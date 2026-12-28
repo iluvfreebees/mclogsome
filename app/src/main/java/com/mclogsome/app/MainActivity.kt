@@ -27,9 +27,13 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -468,7 +472,8 @@ private fun CurveEditor(
     channel: String,
     points: List<Offset>,
     onPointsChange: (List<Offset>) -> Unit,
-    onReset: () -> Unit
+    onReset: () -> Unit,
+    onDraggingChange: (Boolean) -> Unit = {}
 ) {
     var dragIndex by remember(channel) { mutableStateOf(-1) }
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
@@ -496,6 +501,7 @@ private fun CurveEditor(
                 )
                 detectDragGestures(
                     onDragStart = { offset ->
+                        onDraggingChange(true)
                         val n = toNormalized(offset)
                         dragIndex = points.indices.minByOrNull { i ->
                             val p = points[i]
@@ -522,8 +528,14 @@ private fun CurveEditor(
                             onPointsChange(updated)
                         }
                     },
-                    onDragEnd = { dragIndex = -1 },
-                    onDragCancel = { dragIndex = -1 }
+                    onDragEnd = {
+                        dragIndex = -1
+                        onDraggingChange(false)
+                    },
+                    onDragCancel = {
+                        dragIndex = -1
+                        onDraggingChange(false)
+                    }
                 )
             }
     ) {
@@ -588,6 +600,8 @@ private fun CurveEditor(
 private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     val context = LocalContext.current
     var selectedTab by remember { mutableStateOf(ToolTabs[0]) }
+    var controlsExpanded by remember { mutableStateOf(false) }
+    var curveDragging by remember { mutableStateOf(false) }
     var grade by remember { mutableStateOf(GradeState()) }
     var curves by remember { mutableStateOf(defaultCurves()) }
     var curveChannel by remember { mutableStateOf("Master") }
@@ -729,6 +743,17 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
         storedRatio
     }
 
+    // Collapsed: video takes most of the screen. Expanded: the controls
+    // panel grows and pushes the video up into a smaller area.
+    val videoWeight by animateFloatAsState(
+        targetValue = if (controlsExpanded) 1f else 2.4f,
+        animationSpec = tween(320),
+        label = "videoWeight"
+    )
+    LaunchedEffect(videoWeight) {
+        glViewHolder[0]?.requestRender()
+    }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -762,23 +787,33 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .aspectRatio(ratio)
-                    .clip(MaterialTheme.shapes.extraLarge)
-                    .background(Color.Black)
+                    .weight(videoWeight),
+                contentAlignment = Alignment.Center
             ) {
-                AndroidView(
-                    factory = { ctx ->
-                        GLSurfaceView(ctx).apply {
-                            setEGLContextClientVersion(3)
-                            setRenderer(renderer)
-                            renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
-                        }.also { glView ->
-                            glViewHolder[0] = glView
-                            renderer.onFrameAvailable = { glView.requestRender() }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize()
-                )
+                BoxWithConstraints {
+                    val videoWidth = minOf(maxWidth, maxHeight * ratio)
+                    val videoHeight = videoWidth / ratio
+                    Box(
+                        modifier = Modifier
+                            .size(videoWidth, videoHeight)
+                            .clip(MaterialTheme.shapes.extraLarge)
+                            .background(Color.Black)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                GLSurfaceView(ctx).apply {
+                                    setEGLContextClientVersion(3)
+                                    setRenderer(renderer)
+                                    renderMode = GLSurfaceView.RENDERMODE_WHEN_DIRTY
+                                }.also { glView ->
+                                    glViewHolder[0] = glView
+                                    renderer.onFrameAvailable = { glView.requestRender() }
+                                }
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
             }
 
             Row(
@@ -833,7 +868,14 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
             ) {
                 ToolTabs.forEach { tab ->
                     AssistChip(
-                        onClick = { selectedTab = tab },
+                        onClick = {
+                            if (tab == selectedTab) {
+                                controlsExpanded = !controlsExpanded
+                            } else {
+                                selectedTab = tab
+                                controlsExpanded = true
+                            }
+                        },
                         label = { Text(tab) },
                         colors = if (tab == selectedTab) {
                             AssistChipDefaults.assistChipColors(
@@ -848,6 +890,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                 }
             }
 
+            if (controlsExpanded) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
@@ -859,14 +902,75 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .verticalScroll(rememberScrollState())
                         .padding(16.dp)
                 ) {
-                    Text(
-                        text = selectedTab,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = selectedTab,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Spacer(Modifier.weight(1f))
+                        TextButton(onClick = { controlsExpanded = false }) {
+                            Text("Collapse")
+                        }
+                    }
+                    if (selectedTab == "Curves") {
+                        // The curve canvas lives outside any scrollable so
+                        // dragging points can never be stolen by scrolling.
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 12.dp)
+                                .horizontalScroll(rememberScrollState())
+                        ) {
+                            CurveChannels.forEach { channel ->
+                                AssistChip(
+                                    onClick = { curveChannel = channel },
+                                    label = { Text(channel) },
+                                    colors = if (channel == curveChannel) {
+                                        AssistChipDefaults.assistChipColors(
+                                            containerColor = MaterialTheme.colorScheme.primary,
+                                            labelColor = MaterialTheme.colorScheme.onPrimary
+                                        )
+                                    } else {
+                                        AssistChipDefaults.assistChipColors()
+                                    },
+                                    modifier = Modifier.padding(end = 8.dp)
+                                )
+                            }
+                        }
+                        Box(modifier = Modifier.padding(top = 12.dp)) {
+                            CurveEditor(
+                                channel = curveChannel,
+                                points = curves[curveChannel] ?: defaultCurvePoints(),
+                                onPointsChange = { updated ->
+                                    curves = curves + (curveChannel to updated)
+                                },
+                                onReset = {
+                                    curves = curves + (curveChannel to defaultCurvePoints())
+                                },
+                                onDraggingChange = { curveDragging = it }
+                            )
+                        }
+                        Text(
+                            text = "Drag points to shape the curve. Double-tap to reset this channel.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 8.dp)
+                        )
+                    } else {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(
+                                rememberScrollState(),
+                                enabled = !curveDragging
+                            )
+                    ) {
                     when (selectedTab) {
                         "LUTs" -> {
                             if (lutData == null) {
@@ -984,7 +1088,10 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                             SliderRow("Fade", grade.fade, 0f..100f) { grade = grade.copy(fade = it) }
                         }
                     }
+                    }
+                    }
                 }
+            }
             }
         }
     }
