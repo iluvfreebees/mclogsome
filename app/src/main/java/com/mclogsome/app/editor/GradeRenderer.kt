@@ -1,0 +1,586 @@
+package com.mclogsome.app.editor
+
+import android.graphics.SurfaceTexture
+import android.opengl.GLES11Ext
+import android.opengl.GLES20
+import android.opengl.GLES30
+import android.opengl.GLSurfaceView
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.view.Surface
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.FloatBuffer
+import javax.microedition.khronos.egl.EGLConfig
+import javax.microedition.khronos.opengles.GL10
+
+/**
+ * OpenGL ES 3.0 renderer: ExoPlayer decodes into [surface] (a SurfaceTexture
+ * wrapping an external-OES texture), and every frame the video is sampled and
+ * graded through the shader chain before being drawn to the GLSurfaceView.
+ *
+ * Denoise runs first, then exposure/WB, the 3D LUT, tone controls, curves,
+ * saturation/vibrance, detail (clarity/sharpness) and finally fade/vignette.
+ */
+class GradeRenderer(
+    private val onSurfaceReady: (Surface) -> Unit
+) : GLSurfaceView.Renderer {
+
+    @Volatile
+    var uniforms: GradeUniforms = GradeUniforms()
+
+    @Volatile
+    var rotationDegrees: Int = 0
+
+    @Volatile
+    var frameWidth: Int = 1920
+
+    @Volatile
+    var frameHeight: Int = 1080
+
+    /** Called (on any thread) whenever a decoded frame is available. */
+    @Volatile
+    var onFrameAvailable: (() -> Unit)? = null
+
+    @Volatile
+    private var curveBytes: ByteArray? = null
+
+    @Volatile
+    private var curveDirty: Boolean = false
+
+    @Volatile
+    private var lutData: LutData? = null
+
+    @Volatile
+    private var lutDirty: Boolean = false
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var surfaceTexture: SurfaceTexture? = null
+    private var surface: Surface? = null
+    private var program: Int = 0
+    private var vao: Int = 0
+    private val videoTextureId = IntArray(1)
+    private val lutTextureId = IntArray(1)
+    private val curveTextureId = IntArray(1)
+    private var hasLut: Boolean = false
+    private val transformMatrix = FloatArray(16)
+
+    fun setCurves(bytes: ByteArray) {
+        curveBytes = bytes
+        curveDirty = true
+    }
+
+    fun setLut(data: LutData?) {
+        lutData = data
+        lutDirty = true
+    }
+
+    fun release() {
+        try {
+            surface?.release()
+        } catch (e: Exception) {
+            // Already released.
+        }
+        surface = null
+        try {
+            surfaceTexture?.release()
+        } catch (e: Exception) {
+            // Already released.
+        }
+        surfaceTexture = null
+    }
+
+    override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
+        // Release any previous producer surface before creating a new one,
+        // so the decoder never targets a stale generation.
+        release()
+        program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (program == 0) {
+            Log.e(TAG, "Shader program failed to build; preview will stay black")
+            return
+        }
+
+        val positions: FloatBuffer = ByteBuffer
+            .allocateDirect(FULLSCREEN_QUAD.size * 4)
+            .order(ByteOrder.nativeOrder())
+            .asFloatBuffer()
+            .apply {
+                put(FULLSCREEN_QUAD)
+                position(0)
+            }
+
+        val vaoIds = IntArray(1)
+        GLES30.glGenVertexArrays(1, vaoIds, 0)
+        vao = vaoIds[0]
+        GLES30.glBindVertexArray(vao)
+
+        val vboIds = IntArray(1)
+        GLES30.glGenBuffers(1, vboIds, 0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, vboIds[0])
+        GLES20.glBufferData(
+            GLES20.GL_ARRAY_BUFFER,
+            positions.capacity() * 4,
+            positions,
+            GLES20.GL_STATIC_DRAW
+        )
+        GLES20.glEnableVertexAttribArray(0)
+        GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, 0)
+
+        val textureIds = IntArray(3)
+        GLES20.glGenTextures(3, textureIds, 0)
+        videoTextureId[0] = textureIds[0]
+        lutTextureId[0] = textureIds[1]
+        curveTextureId[0] = textureIds[2]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId[0])
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+
+        val st = SurfaceTexture(videoTextureId[0])
+        surfaceTexture = st
+        st.setOnFrameAvailableListener(
+            {
+                // Signal only: updateTexImage() must run on the GL thread
+                // inside onDrawFrame, never here on the main thread.
+                framePending = true
+                onFrameAvailable?.invoke()
+            },
+            mainHandler
+        )
+        val newSurface = Surface(st)
+        surface = newSurface
+        mainHandler.post { onSurfaceReady(newSurface) }
+    }
+
+    @Volatile
+    private var framePending: Boolean = false
+
+    override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        GLES20.glViewport(0, 0, width, height)
+    }
+
+    override fun onDrawFrame(gl: GL10?) {
+        if (program == 0) return
+        val st = surfaceTexture ?: return
+
+        if (curveDirty) {
+            uploadCurveTexture()
+            curveDirty = false
+        }
+        if (lutDirty) {
+            uploadLutTexture()
+            lutDirty = false
+        }
+
+        if (framePending) {
+            // The frame-available listener (main thread) already called
+            // updateTexImage; calling again is harmless and keeps the
+            // transform matrix fresh for this draw.
+            st.updateTexImage()
+            framePending = false
+        }
+        st.getTransformMatrix(transformMatrix)
+
+        val u = uniforms
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glClearColor(0f, 0f, 0f, 1f)
+        GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+
+        GLES20.glUseProgram(program)
+        GLES30.glBindVertexArray(vao)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId[0])
+        uniform1i("uTexture", 0)
+        uniformMatrix4("uTexMatrix", transformMatrix)
+
+        val texelX = if (frameWidth > 0) 1f / frameWidth else 1f / 1920f
+        val texelY = if (frameHeight > 0) 1f / frameHeight else 1f / 1080f
+        uniform2f("uTexel", texelX, texelY)
+
+        val rotStep = when (((rotationDegrees % 360) + 360) % 360) {
+            90 -> 1
+            180 -> 2
+            270 -> 3
+            else -> 0
+        }
+        uniform1i("uRotStep", rotStep)
+
+        uniform1f("uExposure", u.exposure)
+        uniform1f("uContrast", u.contrast)
+        uniform1f("uHighlights", u.highlights)
+        uniform1f("uShadows", u.shadows)
+        uniform1f("uWhites", u.whites)
+        uniform1f("uBlacks", u.blacks)
+        uniform1f("uTemperature", u.temperature)
+        uniform1f("uTint", u.tint)
+        uniform1f("uSaturation", u.saturation)
+        uniform1f("uVibrance", u.vibrance)
+        uniform1f("uDenoise", u.denoise)
+        uniform1f("uColorDenoise", u.colorDenoise)
+        uniform1f("uSharpness", u.sharpness)
+        uniform1f("uClarity", u.clarity)
+        uniform1f("uVignette", u.vignette)
+        uniform1f("uFade", u.fade)
+        uniform1f("uLutIntensity", u.lutIntensity)
+        uniform1f("uHasLut", if (hasLut) 1f else 0f)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId[0])
+        uniform1i("uLut", 1)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curveTextureId[0])
+        uniform1i("uCurve", 2)
+
+        GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+        GLES30.glBindVertexArray(0)
+    }
+
+    private fun uploadCurveTexture() {
+        val bytes = curveBytes ?: return
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curveTextureId[0])
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        val buffer = ByteBuffer.wrap(bytes)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            256,
+            1,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            buffer
+        )
+    }
+
+    private fun uploadLutTexture() {
+        val data = lutData
+        if (data == null) {
+            hasLut = false
+            return
+        }
+        val bytes = ByteArray(data.rgb.size / 3 * 4)
+        for (i in data.rgb.indices step 3) {
+            val o = i / 3 * 4
+            bytes[o] = (data.rgb[i].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+            bytes[o + 1] = (data.rgb[i + 1].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+            bytes[o + 2] = (data.rgb[i + 2].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
+            bytes[o + 3] = 255.toByte()
+        }
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId[0])
+        GLES20.glTexParameteri(
+            GLES30.GL_TEXTURE_3D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES30.GL_TEXTURE_3D,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES30.GL_TEXTURE_3D,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES30.GL_TEXTURE_3D,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES30.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES30.GL_TEXTURE_3D,
+            0x8072, // GL_TEXTURE_WRAP_R (not exposed in the GLES20/GLES30 stubs)
+            GLES30.GL_CLAMP_TO_EDGE
+        )
+        val buffer = ByteBuffer.wrap(bytes)
+        GLES30.glTexImage3D(
+            GLES30.GL_TEXTURE_3D,
+            0,
+            GLES30.GL_RGBA8,
+            data.size,
+            data.size,
+            data.size,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            buffer
+        )
+        hasLut = true
+    }
+
+    private fun uniform1f(name: String, value: Float) {
+        val loc = GLES20.glGetUniformLocation(program, name)
+        if (loc >= 0) GLES20.glUniform1f(loc, value)
+    }
+
+    private fun uniform2f(name: String, x: Float, y: Float) {
+        val loc = GLES20.glGetUniformLocation(program, name)
+        if (loc >= 0) GLES20.glUniform2f(loc, x, y)
+    }
+
+    private fun uniform1i(name: String, value: Int) {
+        val loc = GLES20.glGetUniformLocation(program, name)
+        if (loc >= 0) GLES20.glUniform1i(loc, value)
+    }
+
+    private fun uniformMatrix4(name: String, matrix: FloatArray) {
+        val loc = GLES20.glGetUniformLocation(program, name)
+        if (loc >= 0) GLES20.glUniformMatrix4fv(loc, 1, false, matrix, 0)
+    }
+
+    companion object {
+        private const val TAG = "GradeRenderer"
+
+        private val FULLSCREEN_QUAD = floatArrayOf(
+            -1f, -1f,
+            1f, -1f,
+            -1f, 1f,
+            1f, 1f
+        )
+
+        private const val VERTEX_SHADER = """
+            #version 300 es
+            layout(location = 0) in vec2 aPos;
+            out vec2 vUv;
+            void main() {
+                vUv = aPos * 0.5 + 0.5;
+                gl_Position = vec4(aPos, 0.0, 1.0);
+            }
+        """
+
+        private val FRAGMENT_SHADER = """
+            #version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision highp float;
+
+            uniform samplerExternalOES uTexture;
+            uniform sampler3D uLut;
+            uniform sampler2D uCurve;
+            uniform mat4 uTexMatrix;
+            uniform vec2 uTexel;
+            uniform int uRotStep;
+
+            uniform float uExposure;
+            uniform float uContrast;
+            uniform float uHighlights;
+            uniform float uShadows;
+            uniform float uWhites;
+            uniform float uBlacks;
+            uniform float uTemperature;
+            uniform float uTint;
+            uniform float uSaturation;
+            uniform float uVibrance;
+            uniform float uDenoise;
+            uniform float uColorDenoise;
+            uniform float uSharpness;
+            uniform float uClarity;
+            uniform float uVignette;
+            uniform float uFade;
+            uniform float uLutIntensity;
+            uniform float uHasLut;
+
+            in vec2 vUv;
+            out vec4 outColor;
+
+            float luma(vec3 c) {
+                return dot(c, vec3(0.2126, 0.7152, 0.0722));
+            }
+
+            vec2 rotUv(vec2 uv, int step) {
+                // The SurfaceTexture transform matrix already carries the
+                // display rotation for rotated buffers (same path that made
+                // PlayerView show these clips upright), so no extra UV
+                // rotation is applied here.
+                return uv;
+            }
+
+            vec3 sampleVideo(vec2 uv) {
+                vec2 tuv = (uTexMatrix * vec4(uv, 0.0, 1.0)).xy;
+                return texture(uTexture, rotUv(tuv, uRotStep)).rgb;
+            }
+
+            vec3 edgePreservingBlur(vec3 center) {
+                vec3 sum = center;
+                float wsum = 1.0;
+                for (int dx = -1; dx <= 1; dx++) {
+                    for (int dy = -1; dy <= 1; dy++) {
+                        if (dx == 0 && dy == 0) continue;
+                        vec3 s = sampleVideo(vUv + vec2(float(dx), float(dy)) * uTexel);
+                        float dist = length(s - center);
+                        float w = exp(-dist * dist * 90.0);
+                        sum += s * w;
+                        wsum += w;
+                    }
+                }
+                return sum / wsum;
+            }
+
+            main void_placeholder() {}
+        """.replace("main void_placeholder() {}", fragmentMainBody())
+
+        private fun fragmentMainBody(): String = """
+            void main() {
+                vec3 color = sampleVideo(vUv);
+
+                // Denoise first, before grading amplifies the noise.
+                if (uDenoise > 0.5) {
+                    vec3 denoised = edgePreservingBlur(color);
+                    color = mix(color, denoised, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
+                }
+                if (uColorDenoise > 0.5) {
+                    vec3 blurred = edgePreservingBlur(color);
+                    float l = max(luma(color), 0.001);
+                    vec3 chromaOnly = blurred * (l / max(luma(blurred), 0.001));
+                    color = mix(color, chromaOnly, clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.8);
+                }
+
+                // Exposure + white balance.
+                color *= exp2(uExposure);
+                color.r *= 1.0 + uTemperature * 0.0018;
+                color.b *= 1.0 - uTemperature * 0.0018;
+                color.g *= 1.0 + uTint * 0.0012;
+
+                // 3D LUT (conversion / creative), applied after exposure/WB.
+                if (uHasLut > 0.5) {
+                    vec3 lutColor = texture(uLut, clamp(color, 0.0, 1.0)).rgb;
+                    color = mix(color, lutColor, clamp(uLutIntensity, 0.0, 1.0));
+                }
+
+                // Tone shaping.
+                float lum = luma(color);
+                color *= 1.0 + uShadows * 0.01 * (1.0 - lum) * (1.0 - lum);
+                color *= 1.0 + uHighlights * 0.01 * lum * lum;
+                color *= 1.0 + uWhites * 0.004 * lum * lum * lum;
+                color += vec3(uBlacks * 0.0018) * (1.0 - lum);
+                float contrastFactor = 1.0 + uContrast * 0.01;
+                color = (color - 0.18) * contrastFactor + 0.18;
+
+                // Curves (per-channel RGB through the baked curve texture).
+                float cr = texture(uCurve, vec2(clamp(color.r, 0.0, 1.0), 0.5)).r;
+                float cg = texture(uCurve, vec2(clamp(color.g, 0.0, 1.0), 0.5)).g;
+                float cb = texture(uCurve, vec2(clamp(color.b, 0.0, 1.0), 0.5)).b;
+                color = vec3(cr, cg, cb);
+
+                // Saturation + vibrance.
+                float l2 = luma(color);
+                float sat = 1.0 + uSaturation * 0.01;
+                color = mix(vec3(l2), color, sat);
+                float vibranceAmt = uVibrance * 0.01;
+                float satMask = clamp(1.0 - abs(color.r - color.g) - abs(color.g - color.b), 0.0, 1.0);
+                color = mix(color, mix(vec3(luma(color)), color, 1.0 + vibranceAmt), 0.4 + 0.6 * satMask);
+
+                // Detail: local contrast (clarity) + unsharp mask (sharpness).
+                if (uClarity > 0.5 || uSharpness > 0.5) {
+                    vec3 nearBlur = (
+                        sampleVideo(vUv + vec2(uTexel.x, 0.0)) +
+                        sampleVideo(vUv - vec2(uTexel.x, 0.0)) +
+                        sampleVideo(vUv + vec2(0.0, uTexel.y)) +
+                        sampleVideo(vUv - vec2(0.0, uTexel.y))
+                    ) * 0.25;
+                    if (uClarity > 0.5) {
+                        color += (color - nearBlur) * uClarity * 0.012;
+                    }
+                    if (uSharpness > 0.5) {
+                        color += (color - nearBlur) * uSharpness * 0.02;
+                    }
+                }
+
+                // Fade + vignette last.
+                if (uFade > 0.5) {
+                    float f = clamp(uFade / 100.0, 0.0, 1.0);
+                    float l3 = luma(color);
+                    color = mix(color, vec3(l3), f * 0.35);
+                    color += vec3(0.06 * f) * (1.0 - l3);
+                }
+                if (uVignette > 0.5) {
+                    float d = distance(vUv, vec2(0.5));
+                    float vig = clamp(uVignette / 100.0, 0.0, 1.0);
+                    float factor = 1.0 - vig * smoothstep(0.45, 0.95, d * 1.4) * 0.85;
+                    color *= factor;
+                }
+
+                outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+            }
+        """.trimIndent()
+
+        private fun buildProgram(vertexShader: String, fragmentShader: String): Int {
+            val vertex = compileShader(GLES20.GL_VERTEX_SHADER, vertexShader)
+            if (vertex == 0) return 0
+            val fragment = compileShader(GLES20.GL_FRAGMENT_SHADER, fragmentShader)
+            if (fragment == 0) {
+                GLES20.glDeleteShader(vertex)
+                return 0
+            }
+            val program = GLES20.glCreateProgram()
+            GLES20.glAttachShader(program, vertex)
+            GLES20.glAttachShader(program, fragment)
+            GLES20.glLinkProgram(program)
+            val linkStatus = IntArray(1)
+            GLES20.glGetProgramiv(program, GLES20.GL_LINK_STATUS, linkStatus, 0)
+            GLES20.glDeleteShader(vertex)
+            GLES20.glDeleteShader(fragment)
+            if (linkStatus[0] == 0) {
+                Log.e(TAG, "Link failed: ${GLES20.glGetProgramInfoLog(program)}")
+                GLES20.glDeleteProgram(program)
+                return 0
+            }
+            return program
+        }
+
+        private fun compileShader(type: Int, source: String): Int {
+            val shader = GLES20.glCreateShader(type)
+            GLES20.glShaderSource(shader, source)
+            GLES20.glCompileShader(shader)
+            val status = IntArray(1)
+            GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
+            if (status[0] == 0) {
+                Log.e(TAG, "Compile failed: ${GLES20.glGetShaderInfoLog(shader)}")
+                GLES20.glDeleteShader(shader)
+                return 0
+            }
+            return shader
+        }
+    }
+}
