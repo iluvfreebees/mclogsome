@@ -31,6 +31,7 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
@@ -47,11 +48,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -59,6 +63,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
@@ -100,14 +105,17 @@ import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -119,7 +127,9 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import com.mclogsome.app.editor.CropState
 import com.mclogsome.app.editor.GradeRenderer
+import com.mclogsome.app.editor.HslAdjustments
 import com.mclogsome.app.editor.GradeState
 import com.mclogsome.app.editor.LutData
 import com.mclogsome.app.editor.buildCurveTextureBytes
@@ -211,7 +221,9 @@ private data class EditSession(
     val grade: GradeState,
     val curves: Map<String, List<Offset>>,
     val lutUri: String?,
-    val lutName: String?
+    val lutName: String?,
+    val crop: CropState = CropState(),
+    val hsl: HslAdjustments = HslAdjustments()
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -269,11 +281,35 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
         } else {
             defaultCurvePoints()
         }
+        val cropObj = o.optJSONObject("crop")
+        val crop = if (cropObj != null) {
+            val aspectValue = cropObj.optDouble("aspect", -1.0)
+            CropState(
+                aspect = if (aspectValue > 0) aspectValue.toFloat() else null,
+                zoom = cropObj.optDouble("zoom", 1.0).toFloat(),
+                panX = cropObj.optDouble("panX", 0.0).toFloat(),
+                panY = cropObj.optDouble("panY", 0.0).toFloat(),
+                fit = cropObj.optBoolean("fit", false)
+            )
+        } else {
+            CropState()
+        }
+        fun floatList(name: String): List<Float> {
+            val arr = o.optJSONArray(name) ?: return List(8) { 0f }
+            return List(8) { i -> arr.optDouble(i, 0.0).toFloat() }
+        }
+        val hsl = HslAdjustments(
+            hue = floatList("hslHue"),
+            saturation = floatList("hslSat"),
+            luminance = floatList("hslLum")
+        )
         EditSession(
             grade = grade,
             curves = mapOf("Master" to points),
             lutUri = o.optString("lutUri").ifEmpty { null },
-            lutName = o.optString("lutName").ifEmpty { null }
+            lutName = o.optString("lutName").ifEmpty { null },
+            crop = crop,
+            hsl = hsl
         )
     } catch (e: Exception) {
         null
@@ -285,6 +321,8 @@ private fun saveSession(
     videoUri: String,
     grade: GradeState,
     curves: Map<String, List<Offset>>,
+    crop: CropState,
+    hsl: HslAdjustments,
     lutUri: Uri?,
     lutName: String?
 ) {
@@ -319,6 +357,16 @@ private fun saveSession(
         curveArray.put(p.y.toDouble())
     }
     o.put("curve", curveArray)
+    val cropObj = JSONObject()
+    cropObj.put("aspect", crop.aspect?.toDouble() ?: -1.0)
+    cropObj.put("zoom", crop.zoom.toDouble())
+    cropObj.put("panX", crop.panX.toDouble())
+    cropObj.put("panY", crop.panY.toDouble())
+    cropObj.put("fit", crop.fit)
+    o.put("crop", cropObj)
+    o.put("hslHue", JSONArray(hsl.hue.map { it.toDouble() }))
+    o.put("hslSat", JSONArray(hsl.saturation.map { it.toDouble() }))
+    o.put("hslLum", JSONArray(hsl.luminance.map { it.toDouble() }))
     o.put("lutUri", lutUri?.toString() ?: "")
     o.put("lutName", lutName ?: "")
     sessionPrefs(context).edit()
@@ -359,11 +407,15 @@ private fun treeDisplayName(treeUri: Uri): String {
     return id?.substringAfterLast('/') ?: treeUri.lastPathSegment ?: "LUT folder"
 }
 
-private val lutCache = mutableMapOf<String, LutData>()
+private val lutCache = object : LinkedHashMap<String, LutData>(16, 0.75f, true) {
+    override fun removeEldestEntry(
+        eldest: MutableMap.MutableEntry<String, LutData>?
+    ): Boolean = size > 12
+}
 
 /** Thumbnail LUT parses run at most 2-at-a-time; a folder can hold dozens
  *  of 65^3 LUTs and parsing all of them concurrently OOMs the app. */
-private val lutThumbDispatcher = Dispatchers.IO.limitedParallelism(2)
+private val lutThumbDispatcher = Dispatchers.IO.limitedParallelism(3)
 
 private fun loadLutCached(context: Context, uri: Uri): LutData? {
     val key = uri.toString()
@@ -376,10 +428,7 @@ private fun loadLutCached(context: Context, uri: Uri): LutData? {
         null
     }
     if (parsed != null) {
-        synchronized(lutCache) {
-            if (lutCache.size >= 8) lutCache.clear()
-            lutCache[key] = parsed
-        }
+        synchronized(lutCache) { lutCache[key] = parsed }
     }
     return parsed
 }
@@ -730,7 +779,156 @@ private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
     }
 }
 
-private val ToolTabs = listOf("LUTs", "Light", "Color", "Curves", "Detail", "Effects")
+private val ToolTabs = listOf(
+    "LUTs", "Light", "Color", "HSL", "Curves", "Detail", "Denoise", "Crop", "Effects"
+)
+
+private val ToolIcons: Map<String, Int> = mapOf(
+    "LUTs" to R.drawable.ic_tab_luts,
+    "Light" to R.drawable.ic_tab_light,
+    "Color" to R.drawable.ic_tab_color,
+    "HSL" to R.drawable.ic_tab_hsl,
+    "Curves" to R.drawable.ic_tab_curves,
+    "Detail" to R.drawable.ic_tab_detail,
+    "Denoise" to R.drawable.ic_tab_denoise,
+    "Crop" to R.drawable.ic_tab_crop,
+    "Effects" to R.drawable.ic_tab_effects
+)
+
+@Composable
+private fun ToolTabButton(
+    tab: String,
+    icon: Int,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val contentColor = if (selected) {
+        MaterialTheme.colorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Column(
+        modifier = Modifier
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            painter = painterResource(icon),
+            contentDescription = tab,
+            tint = contentColor,
+            modifier = Modifier.size(24.dp)
+        )
+        Text(
+            text = tab,
+            style = MaterialTheme.typography.labelSmall,
+            color = contentColor,
+            maxLines = 1,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+    }
+}
+
+/**
+ * Thin custom slider: 3dp track, small thumb, 1:1 finger tracking with no
+ * touch-slop delay, and double-tap to reset (consumed in the gesture loop
+ * so the thumb never jumps to the tap position on the second tap).
+ */
+@Composable
+private fun ThinSlider(
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    resetValue: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    showTrack: Boolean = true
+) {
+    val currentOnChange by rememberUpdatedState(onValueChange)
+    val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
+    val activeColor = MaterialTheme.colorScheme.primary
+    val thumbColor = MaterialTheme.colorScheme.primary
+    val thumbInnerColor = MaterialTheme.colorScheme.background
+    val fraction = ((value - valueRange.start) /
+        (valueRange.endInclusive - valueRange.start)).coerceIn(0f, 1f)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(32.dp)
+    ) {
+        val thumbRadiusPx = with(LocalDensity.current) { 9.dp.toPx() }
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val trackStartX = thumbRadiusPx
+            val trackEndX = size.width - thumbRadiusPx
+            val cy = size.height / 2
+            val thumbX = trackStartX + fraction * (trackEndX - trackStartX)
+            if (showTrack) {
+                drawLine(
+                    color = trackColor,
+                    start = Offset(trackStartX, cy),
+                    end = Offset(trackEndX, cy),
+                    strokeWidth = 3.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+                drawLine(
+                    color = activeColor,
+                    start = Offset(trackStartX, cy),
+                    end = Offset(thumbX, cy),
+                    strokeWidth = 3.dp.toPx(),
+                    cap = StrokeCap.Round
+                )
+            }
+            drawCircle(color = thumbColor, radius = thumbRadiusPx, center = Offset(thumbX, cy))
+            drawCircle(
+                color = thumbInnerColor,
+                radius = 3.5.dp.toPx(),
+                center = Offset(thumbX, cy)
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .pointerInput(valueRange, resetValue) {
+                    var lastTapMs = 0L
+                    fun valueAt(x: Float): Float {
+                        val f = ((x - thumbRadiusPx) /
+                            (size.width - 2 * thumbRadiusPx)).coerceIn(0f, 1f)
+                        return valueRange.start +
+                            f * (valueRange.endInclusive - valueRange.start)
+                    }
+                    awaitPointerEventScope {
+                        while (true) {
+                            val down = awaitPointerEvent(PointerEventPass.Main)
+                                .changes.firstOrNull { it.changedToDown() } ?: continue
+                            val now = down.uptimeMillis
+                            if (now - lastTapMs < 300) {
+                                lastTapMs = 0L
+                                currentOnChange(resetValue)
+                                down.consume()
+                                while (true) {
+                                    val e = awaitPointerEvent(PointerEventPass.Main)
+                                    val c = e.changes.firstOrNull { it.id == down.id }
+                                    if (c == null || !c.pressed) break
+                                    c.consume()
+                                }
+                                continue
+                            }
+                            lastTapMs = now
+                            currentOnChange(valueAt(down.position.x))
+                            down.consume()
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                                currentOnChange(valueAt(change.position.x))
+                                change.consume()
+                                if (!change.pressed) break
+                            }
+                        }
+                    }
+                }
+        )
+    }
+}
 
 @Composable
 private fun SliderRow(
@@ -756,47 +954,24 @@ private fun SliderRow(
                 color = MaterialTheme.colorScheme.primary
             )
         }
-        val currentOnValueChange by rememberUpdatedState(onValueChange)
         var lastTick by remember { mutableStateOf(0) }
         val haptic = LocalHapticFeedback.current
-        Slider(
+        ThinSlider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+            valueRange = valueRange,
+            resetValue = resetValue,
             onValueChange = { raw ->
                 // Snap-to-zero detent plus haptic ticks while dragging.
+                // Double-tap reset also lands here (resetValue == 0), giving
+                // the heavier Confirm "thock" whenever it snaps home.
                 val snapped = if (abs(raw) < 2.5f) 0f else raw
                 if (snapped == 0f && value != 0f) {
-                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
                 } else if (snapped.toInt() != lastTick) {
                     haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                 }
                 lastTick = snapped.toInt()
-                currentOnValueChange(snapped)
-            },
-            valueRange = valueRange,
-            modifier = Modifier.pointerInput(resetValue) {
-                // Intercept a second tap in the Initial pass and consume it,
-                // so the slider's own tap-to-position handling never sees it.
-                var lastTapMs = 0L
-                awaitPointerEventScope {
-                    while (true) {
-                        val down = awaitPointerEvent(PointerEventPass.Initial)
-                            .changes.firstOrNull { it.changedToDown() } ?: continue
-                        val now = down.uptimeMillis
-                        if (now - lastTapMs < 300) {
-                            lastTapMs = 0L
-                            currentOnValueChange(resetValue)
-                            down.consume()
-                            while (true) {
-                                val e = awaitPointerEvent(PointerEventPass.Initial)
-                                val c = e.changes.firstOrNull { it.id == down.id }
-                                if (c == null || !c.pressed) break
-                                c.consume()
-                            }
-                        } else {
-                            lastTapMs = now
-                        }
-                    }
-                }
+                onValueChange(snapped)
             }
         )
     }
@@ -1032,8 +1207,8 @@ private fun LutPanel(
     videoUri: Uri,
     folders: List<Uri>,
     favorites: Set<String>,
+    selectedLutUri: Uri?,
     onToggleFavorite: (Uri) -> Unit,
-    onImport: () -> Unit,
     onRemove: () -> Unit,
     onApply: (Uri, String) -> Unit
 ) {
@@ -1044,7 +1219,11 @@ private fun LutPanel(
         value = withContext(Dispatchers.IO) { loadFrameBitmap(context, videoUri) }
     }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+    ) {
     when (val current = view) {
         is LutView.Folders -> {
             if (favorites.isNotEmpty()) {
@@ -1084,7 +1263,7 @@ private fun LutPanel(
             }
             if (folders.isEmpty()) {
                 Text(
-                    text = "No LUT folders yet. Add your LUT folders in Settings (gear icon on the home page), or import a single .cube below.",
+                    text = "No LUT folders yet. Add your LUT folders in Settings (gear icon on the home page) to browse them here.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 12.dp)
@@ -1128,12 +1307,12 @@ private fun LutPanel(
                     }
                 }
             }
-            Button(
-                onClick = onImport,
-                modifier = Modifier.padding(top = 16.dp)
-            ) {
-                Text("Import .cube LUT")
-            }
+            Text(
+                text = "Manage folders in Settings (gear icon on the home page).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 12.dp)
+            )
         }
         is LutView.Favorites -> {
             LutListHeader(title = "Favourites") { view = LutView.Folders }
@@ -1145,9 +1324,12 @@ private fun LutPanel(
                 files = files,
                 frameBitmap = frameBitmap,
                 favorites = favorites,
+                selectedUri = selectedLutUri,
                 onToggleFavorite = onToggleFavorite,
                 onApply = onApply,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(100.dp)
             )
         }
         is LutView.Folder -> {
@@ -1167,9 +1349,12 @@ private fun LutPanel(
                     files = files,
                     frameBitmap = frameBitmap,
                     favorites = favorites,
+                    selectedUri = selectedLutUri,
                     onToggleFavorite = onToggleFavorite,
                     onApply = onApply,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(100.dp)
                 )
             }
         }
@@ -1213,7 +1398,7 @@ private fun LutListHeader(title: String, onBack: () -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 12.dp),
+            .padding(top = 12.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(onClick = onBack) {
@@ -1237,27 +1422,28 @@ private fun LutGrid(
     files: List<LutFile>,
     frameBitmap: Bitmap?,
     favorites: Set<String>,
+    selectedUri: Uri?,
     onToggleFavorite: (Uri) -> Unit,
     onApply: (Uri, String) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    // Lazy so thumbnail LUT parses only run for visible items; composing
-    // every file in a folder at once OOMs on large (65^3) LUT packs.
-    LazyVerticalGrid(
-        columns = GridCells.Fixed(3),
+    // Horizontal scroller: swipe sideways to browse. Lazy so thumbnail
+    // LUT parses only run for visible items; composing every file in a
+    // folder at once OOMs on large (65^3) LUT packs.
+    LazyRow(
         modifier = modifier.padding(top = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(10.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 8.dp)
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 8.dp)
     ) {
-        items(files, key = { it.uri.toString() }) { file ->
+        lazyRowItems(files, key = { it.uri.toString() }) { file ->
             LutThumbItem(
                 file = file,
                 frameBitmap = frameBitmap,
                 isFavorite = file.uri.toString() in favorites,
+                selected = file.uri.toString() == selectedUri?.toString(),
                 onToggleFavorite = { onToggleFavorite(file.uri) },
                 onApply = { onApply(file.uri, file.name) },
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.size(88.dp)
             )
         }
     }
@@ -1268,6 +1454,7 @@ private fun LutThumbItem(
     file: LutFile,
     frameBitmap: Bitmap?,
     isFavorite: Boolean,
+    selected: Boolean,
     onToggleFavorite: () -> Unit,
     onApply: () -> Unit,
     modifier: Modifier = Modifier
@@ -1284,10 +1471,18 @@ private fun LutThumbItem(
             }
         }
     }
+    BoxWithConstraints(modifier = modifier) {
     Box(
-        modifier = modifier
-            .aspectRatio(1f)
+        modifier = Modifier
+            .fillMaxSize()
             .clip(MaterialTheme.shapes.medium)
+            .then(
+                if (selected) {
+                    Modifier.border(3.dp, MaterialTheme.colorScheme.primary, MaterialTheme.shapes.medium)
+                } else {
+                    Modifier
+                }
+            )
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .clickable { onApply() }
     ) {
@@ -1304,15 +1499,23 @@ private fun LutThumbItem(
             onClick = onToggleFavorite,
             modifier = Modifier
                 .align(Alignment.TopEnd)
-                .padding(6.dp)
-                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                .padding(4.dp)
         ) {
-            Icon(
-                imageVector = Icons.Filled.Favorite,
-                contentDescription = if (isFavorite) "Remove from favourites" else "Favourite",
-                tint = if (isFavorite) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
-                modifier = Modifier.size(18.dp)
-            )
+            if (isFavorite) {
+                Icon(
+                    imageVector = Icons.Filled.Favorite,
+                    contentDescription = "Remove from favourites",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Outlined.FavoriteBorder,
+                    contentDescription = "Favourite",
+                    tint = Color.White.copy(alpha = 0.8f),
+                    modifier = Modifier.size(16.dp)
+                )
+            }
         }
         Text(
             text = file.name,
@@ -1326,6 +1529,7 @@ private fun LutThumbItem(
                 .background(Color.Black.copy(alpha = 0.45f))
                 .padding(horizontal = 6.dp, vertical = 3.dp)
         )
+    }
     }
 }
 
@@ -1354,13 +1558,12 @@ private fun ColorPanel(gradeState: MutableState<GradeState>) {
     SliderRow("Saturation", grade.saturation, -100f..100f) { gradeState.value = grade.copy(saturation = it) }
     SliderRow("Vibrance", grade.vibrance, -100f..100f) { gradeState.value = grade.copy(vibrance = it) }
     SliderRow("Hue shift", grade.hueShift, -100f..100f) { gradeState.value = grade.copy(hueShift = it) }
+    TempSliderRow(value = grade.temperature) { gradeState.value = grade.copy(temperature = it) }
 }
 
 @Composable
 private fun DetailPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
-    SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
-    SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
     SliderRow("Sharpness", grade.sharpness, -100f..100f) { gradeState.value = grade.copy(sharpness = it) }
     SliderRow("Clarity", grade.clarity, -100f..100f) { gradeState.value = grade.copy(clarity = it) }
     SliderRow("Texture", grade.texture, -100f..100f) { gradeState.value = grade.copy(texture = it) }
@@ -1376,6 +1579,355 @@ private fun EffectsPanel(gradeState: MutableState<GradeState>) {
     SliderRow("Glow", grade.glow, 0f..100f) { gradeState.value = grade.copy(glow = it) }
     SliderRow("Chromatic aberration", grade.chroma, 0f..100f) { gradeState.value = grade.copy(chroma = it) }
     SliderRow("Blur", grade.blurFx, 0f..100f) { gradeState.value = grade.copy(blurFx = it) }
+}
+
+@Composable
+private fun TempSliderRow(value: Float, onValueChange: (Float) -> Unit) {
+    var lastTick by remember { mutableStateOf(0) }
+    val haptic = LocalHapticFeedback.current
+    Column(modifier = Modifier.padding(top = 10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(text = "Temperature", style = MaterialTheme.typography.bodyMedium)
+            val signed = "%.0f".format(value)
+            Text(
+                text = if (value > 0f) "+$signed" else signed,
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(32.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                Color(0xFF4A90D9),
+                                Color(0xFFBFE3FF),
+                                Color.White,
+                                Color(0xFFFFD9A0),
+                                Color(0xFFF2994A)
+                            )
+                        )
+                    )
+            )
+            ThinSlider(
+                value = value,
+                valueRange = -100f..100f,
+                resetValue = 0f,
+                showTrack = false,
+                onValueChange = { raw ->
+                    val snapped = if (abs(raw) < 2.5f) 0f else raw
+                    if (snapped == 0f && value != 0f) {
+                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    } else if (snapped.toInt() != lastTick) {
+                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    }
+                    lastTick = snapped.toInt()
+                    onValueChange(snapped)
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun DenoisePanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
+    SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
+    Text(
+        text = "Live GPU denoise while editing; the full-quality pass runs at export.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 10.dp)
+    )
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CropPanel(cropState: MutableState<CropState>) {
+    val crop = cropState.value
+    var customRatio by remember { mutableStateOf(1.78f) }
+    Text(
+        text = "Aspect ratio",
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.padding(top = 12.dp)
+    )
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp)
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        val presets = listOf<Pair<String, Float?>>(
+            "Original" to null,
+            "4:3" to 4f / 3f,
+            "3:4" to 3f / 4f,
+            "16:9" to 16f / 9f,
+            "9:16" to 9f / 16f,
+            "1:1" to 1f,
+            "2.39:1" to 2.39f
+        )
+        presets.forEach { (label, aspect) ->
+            AssistChip(
+                onClick = { cropState.value = crop.copy(aspect = aspect) },
+                label = { Text(label) },
+                colors = if (crop.aspect == aspect) {
+                    AssistChipDefaults.assistChipColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        labelColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    AssistChipDefaults.assistChipColors()
+                }
+            )
+        }
+        AssistChip(
+            onClick = { cropState.value = crop.copy(aspect = customRatio) },
+            label = { Text("Custom") },
+            colors = if (crop.aspect != null && presets.none { it.second == crop.aspect }) {
+                AssistChipDefaults.assistChipColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    labelColor = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                AssistChipDefaults.assistChipColors()
+            }
+        )
+    }
+    SliderRow(
+        label = "Custom ratio",
+        value = customRatio * 100f,
+        valueRange = 50f..250f,
+        resetValue = 100f,
+        format = { "%.2f:1".format(it / 100f) }
+    ) { v ->
+        customRatio = v / 100f
+        cropState.value = cropState.value.copy(aspect = customRatio)
+    }
+    Text(
+        text = "Framing",
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.padding(top = 16.dp)
+    )
+    Row(
+        modifier = Modifier.padding(top = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        AssistChip(
+            onClick = { cropState.value = crop.copy(fit = false) },
+            label = { Text("Fill frame") },
+            colors = if (!crop.fit) {
+                AssistChipDefaults.assistChipColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    labelColor = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                AssistChipDefaults.assistChipColors()
+            }
+        )
+        AssistChip(
+            onClick = { cropState.value = crop.copy(fit = true) },
+            label = { Text("Fit (letterbox)") },
+            colors = if (crop.fit) {
+                AssistChipDefaults.assistChipColors(
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    labelColor = MaterialTheme.colorScheme.onPrimary
+                )
+            } else {
+                AssistChipDefaults.assistChipColors()
+            }
+        )
+    }
+    SliderRow(
+        label = "Zoom",
+        value = crop.zoom * 100f,
+        valueRange = 100f..300f,
+        resetValue = 100f,
+        format = { "%.1fx".format(it / 100f) }
+    ) { cropState.value = cropState.value.copy(zoom = it / 100f) }
+    SliderRow("Pan X", crop.panX, -100f..100f) { cropState.value = cropState.value.copy(panX = it) }
+    SliderRow("Pan Y", crop.panY, -100f..100f) { cropState.value = cropState.value.copy(panY = it) }
+}
+
+@Composable
+private fun HslPanel(hslState: MutableState<HslAdjustments>) {
+    val hsl = hslState.value
+    var selected by remember { mutableStateOf(0) }
+    val names = listOf("Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta")
+    val centersDeg = listOf(0f, 30f, 60f, 120f, 180f, 240f, 270f, 330f)
+    val baseColors = listOf(
+        Color(0xFFE53935),
+        Color(0xFFFB8C00),
+        Color(0xFFFDD835),
+        Color(0xFF43A047),
+        Color(0xFF00ACC1),
+        Color(0xFF1E88E5),
+        Color(0xFF8E24AA),
+        Color(0xFFD81B60)
+    )
+
+    Column(modifier = Modifier.fillMaxSize()) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 12.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(168.dp)
+                    .pointerInput(Unit) {
+                        fun hueAt(pos: Offset): Float {
+                            val dx = (pos.x - size.width / 2).toDouble()
+                            val dy = (pos.y - size.height / 2).toDouble()
+                            var deg = Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat()
+                            deg = (deg + 360f) % 360f
+                            return (deg + 90f) % 360f
+                        }
+                        fun nearestChannel(hue: Float): Int =
+                            centersDeg.indices.minByOrNull { i ->
+                                val d = abs(hue - centersDeg[i])
+                                minOf(d, 360f - d)
+                            } ?: 0
+                        awaitPointerEventScope {
+                            while (true) {
+                                val down = awaitPointerEvent(PointerEventPass.Main)
+                                    .changes.firstOrNull { it.changedToDown() } ?: continue
+                                val channel = nearestChannel(hueAt(down.position))
+                                selected = channel
+                                fun applyHue(pos: Offset) {
+                                    var diff = hueAt(pos) - centersDeg[channel]
+                                    if (diff > 180f) diff -= 360f
+                                    if (diff < -180f) diff += 360f
+                                    val v = (diff / 1.8f).coerceIn(-100f, 100f)
+                                    val cur = hslState.value
+                                    hslState.value = cur.copy(
+                                        hue = cur.hue.mapIndexed { idx, old ->
+                                            if (idx == channel) v else old
+                                        }
+                                    )
+                                }
+                                applyHue(down.position)
+                                down.consume()
+                                while (true) {
+                                    val e = awaitPointerEvent(PointerEventPass.Main)
+                                    val c = e.changes.firstOrNull { it.id == down.id } ?: break
+                                    applyHue(c.position)
+                                    c.consume()
+                                    if (!c.pressed) break
+                                }
+                            }
+                        }
+                    }
+            ) {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val strokePx = 30.dp.toPx()
+                    val insetPx = strokePx / 2
+                    val arcSize = androidx.compose.ui.geometry.Size(
+                        size.width - strokePx,
+                        size.height - strokePx
+                    )
+                    for (deg in 0 until 360 step 3) {
+                        drawArc(
+                            color = Color.hsv(deg.toFloat(), 0.85f, 0.9f),
+                            startAngle = deg - 90f,
+                            sweepAngle = 3.5f,
+                            useCenter = false,
+                            topLeft = Offset(insetPx, insetPx),
+                            size = arcSize,
+                            style = Stroke(width = strokePx)
+                        )
+                    }
+                    val centerColor = Color.hsv(
+                        (centersDeg[selected] + hsl.hue[selected] * 1.8f + 360f) % 360f,
+                        (0.85f * (1f + hsl.saturation[selected] / 100f)).coerceIn(0f, 1f),
+                        (0.8f * (1f + hsl.luminance[selected] / 100f)).coerceIn(0f, 1f)
+                    )
+                    drawCircle(color = centerColor, radius = 40.dp.toPx(), center = center)
+                    drawCircle(
+                        color = Color.White.copy(alpha = 0.75f),
+                        radius = 40.dp.toPx(),
+                        center = center,
+                        style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(top = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            baseColors.forEachIndexed { index, color ->
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(CircleShape)
+                        .background(color)
+                        .then(
+                            if (index == selected) {
+                                Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                            } else {
+                                Modifier.border(1.dp, Color.White.copy(alpha = 0.35f), CircleShape)
+                            }
+                        )
+                        .clickable { selected = index }
+                )
+            }
+        }
+        Text(
+            text = names[selected],
+            style = MaterialTheme.typography.titleSmall,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier
+                .align(Alignment.CenterHorizontally)
+                .padding(top = 8.dp)
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+        ) {
+            SliderRow("Hue", hsl.hue[selected], -100f..100f) { v ->
+                val cur = hslState.value
+                hslState.value = cur.copy(
+                    hue = cur.hue.mapIndexed { idx, old -> if (idx == selected) v else old }
+                )
+            }
+            SliderRow("Saturation", hsl.saturation[selected], -100f..100f) { v ->
+                val cur = hslState.value
+                hslState.value = cur.copy(
+                    saturation = cur.saturation.mapIndexed { idx, old -> if (idx == selected) v else old }
+                )
+            }
+            SliderRow("Luminance", hsl.luminance[selected], -100f..100f) { v ->
+                val cur = hslState.value
+                hslState.value = cur.copy(
+                    luminance = cur.luminance.mapIndexed { idx, old -> if (idx == selected) v else old }
+                )
+            }
+            Text(
+                text = "Drag around the wheel to shift this colour's hue. Double-tap a slider to reset it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+    }
 }
 
 @Composable
@@ -1423,6 +1975,12 @@ private fun EditorScreen(
     }
     val curvesState = remember(target.uri) {
         mutableStateOf(initialSession?.curves ?: defaultCurves())
+    }
+    val cropState = remember(target.uri) {
+        mutableStateOf(initialSession?.crop ?: CropState())
+    }
+    val hslState = remember(target.uri) {
+        mutableStateOf(initialSession?.hsl ?: HslAdjustments())
     }
     var lutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
@@ -1502,13 +2060,20 @@ private fun EditorScreen(
     // opened, so merely opening a clip doesn't create a resume prompt.
     val initialGradeSnapshot = gradeState.value
     val initialCurvesSnapshot = curvesState.value
+    val initialCropSnapshot = cropState.value
+    val initialHslSnapshot = hslState.value
     val initialLutUriString = initialSession?.lutUri
     fun maybeSaveSession(g: GradeState, c: Map<String, List<Offset>>) {
         if (g != initialGradeSnapshot ||
             c != initialCurvesSnapshot ||
+            cropState.value != initialCropSnapshot ||
+            hslState.value != initialHslSnapshot ||
             lutUri?.toString() != initialLutUriString
         ) {
-            saveSession(context, target.uri.toString(), g, c, lutUri, lutName)
+            saveSession(
+                context, target.uri.toString(), g, c,
+                cropState.value, hslState.value, lutUri, lutName
+            )
         }
     }
 
@@ -1556,7 +2121,10 @@ private fun EditorScreen(
             } else {
                 lutData = parsed
                 lutError = null
-                saveSession(context, target.uri.toString(), gradeState.value, curvesState.value, uri, lutName)
+                saveSession(
+                    context, target.uri.toString(), gradeState.value, curvesState.value,
+                    cropState.value, hslState.value, uri, lutName
+                )
             }
         }
     }
@@ -1582,10 +2150,28 @@ private fun EditorScreen(
     } else {
         4f / 3f
     }
-    val ratio = if (rotation == 90 || rotation == 270) {
+    val sourceDisplayRatio = if (rotation == 90 || rotation == 270) {
         1f / storedRatio
     } else {
         storedRatio
+    }
+    val ratio = cropState.value.aspect ?: sourceDisplayRatio
+
+    LaunchedEffect(cropState.value, sourceDisplayRatio) {
+        val crop = cropState.value
+        renderer.cropZoom = crop.zoom
+        renderer.cropPanX = crop.panX / 100f
+        renderer.cropPanY = crop.panY / 100f
+        renderer.cropFit = if (crop.fit) 1f else 0f
+        renderer.imageAspect = sourceDisplayRatio
+        glViewHolder[0]?.requestRender()
+    }
+    LaunchedEffect(hslState.value) {
+        val hsl = hslState.value
+        renderer.hslHue = hsl.hue.toFloatArray()
+        renderer.hslSat = hsl.saturation.toFloatArray()
+        renderer.hslLum = hsl.luminance.toFloatArray()
+        glViewHolder[0]?.requestRender()
     }
 
     // Collapsed: video takes most of the screen. Expanded: the panel owns
@@ -1789,7 +2375,10 @@ private fun EditorScreen(
                     .horizontalScroll(rememberScrollState())
             ) {
                 ToolTabs.forEach { tab ->
-                    AssistChip(
+                    ToolTabButton(
+                        tab = tab,
+                        icon = ToolIcons[tab] ?: R.drawable.ic_tab_effects,
+                        selected = tab == selectedTab,
                         onClick = {
                             if (tab == selectedTab) {
                                 controlsExpanded = !controlsExpanded
@@ -1797,17 +2386,7 @@ private fun EditorScreen(
                                 selectedTab = tab
                                 controlsExpanded = true
                             }
-                        },
-                        label = { Text(tab) },
-                        colors = if (tab == selectedTab) {
-                            AssistChipDefaults.assistChipColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                labelColor = MaterialTheme.colorScheme.onPrimary
-                            )
-                        } else {
-                            AssistChipDefaults.assistChipColors()
-                        },
-                        modifier = Modifier.padding(end = 8.dp)
+                        }
                     )
                 }
             }
@@ -1839,6 +2418,8 @@ private fun EditorScreen(
                         // The curve canvas lives outside any scrollable so
                         // dragging points can never be stolen by scrolling.
                         CurvesPanel(curvesState) { curveDragging = it }
+                    } else if (selectedTab == "HSL") {
+                        HslPanel(hslState)
                     } else if (selectedTab == "LUTs") {
                         LutPanel(
                             gradeState = gradeState,
@@ -1857,7 +2438,7 @@ private fun EditorScreen(
                                 favorites = newFavorites
                                 saveFavorites(context, newFavorites)
                             },
-                            onImport = { lutPicker.launch(arrayOf("*/*")) },
+                            selectedLutUri = lutUri,
                             onRemove = { lutUri = null },
                             onApply = { uri, name ->
                                 lutUri = uri
@@ -1882,6 +2463,12 @@ private fun EditorScreen(
                         }
                         "Detail" -> {
                             DetailPanel(gradeState)
+                        }
+                        "Denoise" -> {
+                            DenoisePanel(gradeState)
+                        }
+                        "Crop" -> {
+                            CropPanel(cropState)
                         }
                         "Effects" -> {
                             EffectsPanel(gradeState)

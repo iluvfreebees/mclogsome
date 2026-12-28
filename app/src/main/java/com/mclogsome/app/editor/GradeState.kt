@@ -89,6 +89,22 @@ data class GradeState(
 
 class LutData(val size: Int, val rgb: FloatArray)
 
+/** Geometric crop/reframe applied to the preview canvas (and future export). */
+data class CropState(
+    val aspect: Float? = null,
+    val zoom: Float = 1f,
+    val panX: Float = 0f,
+    val panY: Float = 0f,
+    val fit: Boolean = false
+)
+
+/** Per-color-range HSL adjustments (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta). */
+data class HslAdjustments(
+    val hue: List<Float> = List(8) { 0f },
+    val saturation: List<Float> = List(8) { 0f },
+    val luminance: List<Float> = List(8) { 0f }
+)
+
 fun defaultCurvePoints(): List<Offset> = listOf(
     // Gentle S-curve: lifts midtone contrast the way Lightroom's default
     // tone curve does, while keeping endpoints anchored.
@@ -159,6 +175,40 @@ fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
     }
     stream.bufferedReader().useLines { lines ->
         for (rawLine in lines) {
+            // Fast path for numeric data lines (the vast majority in a
+            // 65^3 LUT): scan three floats manually instead of regex
+            // splitting every line.
+            var firstIdx = 0
+            while (firstIdx < rawLine.length &&
+                (rawLine[firstIdx] == ' ' || rawLine[firstIdx] == '\t')
+            ) firstIdx++
+            if (firstIdx < rawLine.length) {
+                val fc = rawLine[firstIdx]
+                if (fc.isDigit() || fc == '.' || fc == '-') {
+                    var idx = firstIdx
+                    var parsed = 0
+                    val trip = FloatArray(3)
+                    while (idx < rawLine.length && parsed < 3) {
+                        while (idx < rawLine.length &&
+                            (rawLine[idx] == ' ' || rawLine[idx] == '\t' || rawLine[idx] == ',')
+                        ) idx++
+                        if (idx >= rawLine.length || rawLine[idx] == '#') break
+                        val start = idx
+                        while (idx < rawLine.length &&
+                            rawLine[idx] != ' ' && rawLine[idx] != '\t' &&
+                            rawLine[idx] != ',' && rawLine[idx] != '#'
+                        ) idx++
+                        val v = rawLine.substring(start, idx).toFloatOrNull() ?: break
+                        trip[parsed++] = v
+                    }
+                    if (parsed == 3) {
+                        addValue(trip[0])
+                        addValue(trip[1])
+                        addValue(trip[2])
+                    }
+                    continue
+                }
+            }
             val line = rawLine.replace(',', ' ').substringBefore("#").trim()
             if (line.isEmpty()) continue
             val parts = line.split(Regex("\\s+"))

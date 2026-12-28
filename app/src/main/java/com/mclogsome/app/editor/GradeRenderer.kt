@@ -39,6 +39,34 @@ class GradeRenderer(
     @Volatile
     var frameHeight: Int = 1080
 
+    @Volatile
+    var hslHue = FloatArray(8)
+
+    @Volatile
+    var hslSat = FloatArray(8)
+
+    @Volatile
+    var hslLum = FloatArray(8)
+
+    @Volatile
+    var cropZoom: Float = 1f
+
+    @Volatile
+    var cropPanX: Float = 0f
+
+    @Volatile
+    var cropPanY: Float = 0f
+
+    @Volatile
+    var cropFit: Float = 0f
+
+    /** Display-space source aspect (width/height after rotation swap). */
+    @Volatile
+    var imageAspect: Float = 1.333f
+
+    private var boxWidth: Int = 1
+    private var boxHeight: Int = 1
+
     /** Called (on any thread) whenever a decoded frame is available. */
     @Volatile
     var onFrameAvailable: (() -> Unit)? = null
@@ -175,6 +203,8 @@ class GradeRenderer(
     private var framePending: Boolean = false
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
+        boxWidth = width
+        boxHeight = height
         GLES20.glViewport(0, 0, width, height)
     }
 
@@ -250,6 +280,14 @@ class GradeRenderer(
         uniform1f("uChroma", u.chroma)
         uniform1f("uBlurFx", u.blurFx)
         uniform1f("uTime", (System.nanoTime() / 1_000_000_000f))
+        uniform1f("uCropZoom", cropZoom)
+        uniform2f("uCropPan", cropPanX, cropPanY)
+        uniform1f("uCropFit", cropFit)
+        uniform1f("uImgAspect", imageAspect)
+        uniform1f("uBoxAspect", if (boxHeight > 0) boxWidth.toFloat() / boxHeight else 1f)
+        uniformArray1f("uHslHue", hslHue)
+        uniformArray1f("uHslSat", hslSat)
+        uniformArray1f("uHslLum", hslLum)
         uniform1f("uLutIntensity", u.lutIntensity)
         uniform1f("uHasLut", if (hasLut) 1f else 0f)
 
@@ -358,6 +396,11 @@ class GradeRenderer(
         hasLut = true
     }
 
+    private fun uniformArray1f(name: String, values: FloatArray) {
+        val loc = GLES20.glGetUniformLocation(program, "$name[0]")
+        if (loc >= 0) GLES20.glUniform1fv(loc, values.size, values, 0)
+    }
+
     private fun uniform1f(name: String, value: Float) {
         val loc = GLES20.glGetUniformLocation(program, name)
         if (loc >= 0) GLES20.glUniform1f(loc, value)
@@ -434,6 +477,14 @@ class GradeRenderer(
             uniform float uChroma;
             uniform float uBlurFx;
             uniform float uTime;
+            uniform float uHslHue[8];
+            uniform float uHslSat[8];
+            uniform float uHslLum[8];
+            uniform float uCropZoom;
+            uniform vec2 uCropPan;
+            uniform float uCropFit;
+            uniform float uImgAspect;
+            uniform float uBoxAspect;
             uniform float uLutIntensity;
             uniform float uHasLut;
 
@@ -457,13 +508,13 @@ class GradeRenderer(
                 return texture(uTexture, rotUv(tuv, uRotStep)).rgb;
             }
 
-            vec3 edgePreservingBlur(vec3 center) {
+            vec3 edgePreservingBlur(vec3 center, vec2 centerUv) {
                 vec3 sum = center;
                 float wsum = 1.0;
                 for (int dx = -1; dx <= 1; dx++) {
                     for (int dy = -1; dy <= 1; dy++) {
                         if (dx == 0 && dy == 0) continue;
-                        vec3 s = sampleVideo(vUv + vec2(float(dx), float(dy)) * uTexel);
+                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel);
                         float dist = length(s - center);
                         float w = exp(-dist * dist * 90.0);
                         sum += s * w;
@@ -473,23 +524,102 @@ class GradeRenderer(
                 return sum / wsum;
             }
 
+            float hue2rgb(float p, float q, float t) {
+                if (t < 0.0) t += 1.0;
+                if (t > 1.0) t -= 1.0;
+                if (t < 1.0 / 6.0) return p + (q - p) * 6.0 * t;
+                if (t < 0.5) return q;
+                if (t < 2.0 / 3.0) return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+                return p;
+            }
+
+            vec3 rgb2hsl(vec3 c) {
+                float mx = max(c.r, max(c.g, c.b));
+                float mn = min(c.r, min(c.g, c.b));
+                float l = (mx + mn) * 0.5;
+                if (mx == mn) return vec3(0.0, 0.0, l);
+                float d = mx - mn;
+                float s = l > 0.5 ? d / (2.0 - mx - mn) : d / (mx + mn);
+                float h;
+                if (mx == c.r) h = mod((c.g - c.b) / d, 6.0) / 6.0;
+                else if (mx == c.g) h = ((c.b - c.r) / d + 2.0) / 6.0;
+                else h = ((c.r - c.g) / d + 4.0) / 6.0;
+                if (h < 0.0) h += 1.0;
+                return vec3(h, s, l);
+            }
+
+            vec3 hsl2rgb(vec3 hsl) {
+                float h = hsl.x;
+                float s = hsl.y;
+                float l = hsl.z;
+                if (s == 0.0) return vec3(l);
+                float q = l < 0.5 ? l * (1.0 + s) : l + s - l * s;
+                float p = 2.0 * l - q;
+                return vec3(
+                    hue2rgb(p, q, h + 1.0 / 3.0),
+                    hue2rgb(p, q, h),
+                    hue2rgb(p, q, h - 1.0 / 3.0)
+                );
+            }
+
+            vec3 applyHsl(vec3 c) {
+                vec3 hsl = rgb2hsl(c);
+                float h = hsl.x;
+                float centers[8] = float[8](0.0, 0.0833, 0.1667, 0.3333, 0.5, 0.6667, 0.75, 0.9167);
+                float wSum = 0.0;
+                float hShift = 0.0;
+                float sShift = 0.0;
+                float lShift = 0.0;
+                for (int i = 0; i < 8; i++) {
+                    float dist = abs(h - centers[i]);
+                    dist = min(dist, 1.0 - dist);
+                    float w = 1.0 - smoothstep(0.03, 0.14, dist);
+                    wSum += w;
+                    hShift += w * uHslHue[i];
+                    sShift += w * uHslSat[i];
+                    lShift += w * uHslLum[i];
+                }
+                if (wSum > 0.001) {
+                    hsl.x = fract(h + (hShift / wSum) / 200.0);
+                    hsl.y = clamp(hsl.y * (1.0 + (sShift / wSum) / 100.0), 0.0, 1.0);
+                    hsl.z = clamp(hsl.z * (1.0 + (lShift / wSum) / 100.0), 0.0, 1.0);
+                }
+                return hsl2rgb(hsl);
+            }
+
+            vec2 cropUv(vec2 uv) {
+                float visW;
+                float visH;
+                if (uCropFit > 0.5) {
+                    visW = min(1.0, uImgAspect / uBoxAspect);
+                    visH = min(1.0, uBoxAspect / uImgAspect);
+                } else {
+                    visW = min(1.0, uBoxAspect / uImgAspect);
+                    visH = min(1.0, uImgAspect / uBoxAspect);
+                }
+                vec2 suv = 0.5 + (uv - 0.5) * vec2(visW, visH);
+                suv = 0.5 + (suv - 0.5) / max(uCropZoom, 0.05) + uCropPan * 0.25;
+                return suv;
+            }
+
             main void_placeholder() {}
         """.replace("main void_placeholder() {}", fragmentMainBody())
 
         private fun fragmentMainBody(): String = """
             void main() {
-                vec3 color = sampleVideo(vUv);
+                vec2 baseUv = cropUv(vUv);
+                vec3 color = sampleVideo(baseUv);
                 if (uChroma > 0.5) {
                     vec2 dir = (vUv - 0.5) * uChroma * 0.0004;
-                    color.r = sampleVideo(vUv + dir).r;
-                    color.b = sampleVideo(vUv - dir).b;
+                    color.r = sampleVideo(baseUv + dir).r;
+                    color.b = sampleVideo(baseUv - dir).b;
                 }
 
                 // Denoise first, before grading amplifies the noise. The
                 // same edge-preserving blur feeds denoise / color denoise /
                 // the artistic blur effect.
                 if (uDenoise > 0.5 || uColorDenoise > 0.5 || uBlurFx > 0.5) {
-                    vec3 blurred = edgePreservingBlur(color);
+                    vec3 blurred = edgePreservingBlur(color, baseUv);
                     if (uDenoise > 0.5) {
                         color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
                     }
@@ -554,14 +684,16 @@ class GradeRenderer(
                     color.b = yy - 1.106 * ir + 1.703 * qr;
                 }
 
+                color = applyHsl(color);
+
                 // Detail: texture (fine local contrast), clarity (coarse
                 // local contrast), sharpness (unsharp mask), dehaze.
                 if (abs(uTextureAmt) > 0.5 || abs(uSharpness) > 0.5) {
                     vec3 nearBlur = (
-                        sampleVideo(vUv + vec2(uTexel.x, 0.0)) +
-                        sampleVideo(vUv - vec2(uTexel.x, 0.0)) +
-                        sampleVideo(vUv + vec2(0.0, uTexel.y)) +
-                        sampleVideo(vUv - vec2(0.0, uTexel.y))
+                        sampleVideo(baseUv + vec2(uTexel.x, 0.0)) +
+                        sampleVideo(baseUv - vec2(uTexel.x, 0.0)) +
+                        sampleVideo(baseUv + vec2(0.0, uTexel.y)) +
+                        sampleVideo(baseUv - vec2(0.0, uTexel.y))
                     ) * 0.25;
                     if (abs(uTextureAmt) > 0.5) {
                         color += (color - nearBlur) * uTextureAmt * 0.02;
@@ -572,10 +704,10 @@ class GradeRenderer(
                 }
                 if (abs(uClarity) > 0.5) {
                     vec3 farBlur = (
-                        sampleVideo(vUv + vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(vUv - vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(vUv + vec2(0.0, uTexel.y * 3.0)) +
-                        sampleVideo(vUv - vec2(0.0, uTexel.y * 3.0))
+                        sampleVideo(baseUv + vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(baseUv - vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(baseUv + vec2(0.0, uTexel.y * 3.0)) +
+                        sampleVideo(baseUv - vec2(0.0, uTexel.y * 3.0))
                     ) * 0.25;
                     color += (color - farBlur) * uClarity * 0.012;
                 }
@@ -590,10 +722,10 @@ class GradeRenderer(
                 // Glow: bleed blurred highlights back into the image.
                 if (uGlow > 0.5) {
                     vec3 nearBlur2 = (
-                        sampleVideo(vUv + vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(vUv - vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(vUv + vec2(0.0, uTexel.y * 3.0)) +
-                        sampleVideo(vUv - vec2(0.0, uTexel.y * 3.0))
+                        sampleVideo(baseUv + vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(baseUv - vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(baseUv + vec2(0.0, uTexel.y * 3.0)) +
+                        sampleVideo(baseUv - vec2(0.0, uTexel.y * 3.0))
                     ) * 0.25;
                     float hl = smoothstep(0.55, 1.0, luma(color));
                     color += nearBlur2 * hl * uGlow * 0.012;
@@ -611,6 +743,11 @@ class GradeRenderer(
                     float vig = clamp(uVignette / 100.0, -1.0, 1.0);
                     float factor = 1.0 - vig * smoothstep(0.45, 0.95, d * 1.4) * 0.85;
                     color *= factor;
+                }
+
+                // Letterbox bars (Fit mode) stay pure black after grading.
+                if (uCropFit > 0.5 && (baseUv.x < 0.0 || baseUv.x > 1.0 || baseUv.y < 0.0 || baseUv.y > 1.0)) {
+                    color = vec3(0.0);
                 }
 
                 // Film grain (animated per frame, stronger in shadows).
