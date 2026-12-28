@@ -25,8 +25,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.animation.core.animateFloatAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -102,7 +101,6 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
-import com.mclogsome.app.editor.CurveChannels
 import com.mclogsome.app.editor.GradeRenderer
 import com.mclogsome.app.editor.GradeState
 import com.mclogsome.app.editor.LutData
@@ -110,7 +108,7 @@ import com.mclogsome.app.editor.buildCurveTextureBytes
 import com.mclogsome.app.editor.defaultCurvePoints
 import com.mclogsome.app.editor.defaultCurves
 import com.mclogsome.app.editor.evalCurve
-import com.mclogsome.app.editor.parseCubeLut
+import com.mclogsome.app.editor.parseCubeLutDetailed
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
@@ -445,6 +443,7 @@ private fun SliderRow(
     label: String,
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
+    resetValue: Float = 0f,
     format: (Float) -> String = { "%.0f".format(it) },
     onValueChange: (Float) -> Unit
 ) {
@@ -463,10 +462,36 @@ private fun SliderRow(
                 color = MaterialTheme.colorScheme.primary
             )
         }
+        val currentOnValueChange by rememberUpdatedState(onValueChange)
         Slider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
             onValueChange = onValueChange,
-            valueRange = valueRange
+            valueRange = valueRange,
+            modifier = Modifier.pointerInput(resetValue) {
+                // Intercept a second tap in the Initial pass and consume it,
+                // so the slider's own tap-to-position handling never sees it.
+                var lastTapMs = 0L
+                awaitPointerEventScope {
+                    while (true) {
+                        val down = awaitPointerEvent(PointerEventPass.Initial)
+                            .changes.firstOrNull { it.changedToDown() } ?: continue
+                        val now = down.uptimeMillis
+                        if (now - lastTapMs < 300) {
+                            lastTapMs = 0L
+                            currentOnValueChange(resetValue)
+                            down.consume()
+                            while (true) {
+                                val e = awaitPointerEvent(PointerEventPass.Initial)
+                                val c = e.changes.firstOrNull { it.id == down.id }
+                                if (c == null || !c.pressed) break
+                                c.consume()
+                            }
+                        } else {
+                            lastTapMs = now
+                        }
+                    }
+                }
+            }
         )
     }
 }
@@ -624,6 +649,7 @@ private fun PlaybackControls(player: ExoPlayer) {
     var positionMs by remember(player) { mutableStateOf(0L) }
     var durationMs by remember(player) { mutableStateOf(0L) }
     var scrubPos by remember(player) { mutableStateOf<Float?>(null) }
+    var fps by remember(player) { mutableStateOf(0f) }
 
     LaunchedEffect(player) {
         while (true) {
@@ -631,7 +657,9 @@ private fun PlaybackControls(player: ExoPlayer) {
             val d = player.duration
             if (d > 0) durationMs = d
             isPlaying = player.isPlaying
-            delay(200)
+            val fr = player.videoFormat?.frameRate ?: 0f
+            if (fr > 0f) fps = fr
+            delay(50)
         }
     }
 
@@ -671,8 +699,11 @@ private fun PlaybackControls(player: ExoPlayer) {
             enabled = durationMs > 0,
             modifier = Modifier.weight(1f)
         )
+        val shownMs = scrubPos?.toLong() ?: positionMs
+        val frameIndex = if (fps > 0f) ((shownMs / 1000f) * fps).toLong() else 0L
+        val totalFrames = if (fps > 0f && durationMs > 0) ((durationMs / 1000f) * fps).toLong() else 0L
         Text(
-            text = "${formatDuration(scrubPos?.toLong() ?: positionMs)} / ${formatDuration(durationMs)}",
+            text = "${formatDuration(shownMs)} • F$frameIndex/$totalFrames",
             style = MaterialTheme.typography.labelMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 8.dp)
@@ -757,6 +788,7 @@ private fun ColorPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
     SliderRow("Saturation", grade.saturation, -100f..100f) { gradeState.value = grade.copy(saturation = it) }
     SliderRow("Vibrance", grade.vibrance, -100f..100f) { gradeState.value = grade.copy(vibrance = it) }
+    SliderRow("Hue shift", grade.hueShift, -100f..100f) { gradeState.value = grade.copy(hueShift = it) }
 }
 
 @Composable
@@ -766,6 +798,8 @@ private fun DetailPanel(gradeState: MutableState<GradeState>) {
     SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
     SliderRow("Sharpness", grade.sharpness, 0f..100f) { gradeState.value = grade.copy(sharpness = it) }
     SliderRow("Clarity", grade.clarity, 0f..100f) { gradeState.value = grade.copy(clarity = it) }
+    SliderRow("Texture", grade.texture, 0f..100f) { gradeState.value = grade.copy(texture = it) }
+    SliderRow("Dehaze", grade.dehaze, 0f..100f) { gradeState.value = grade.copy(dehaze = it) }
 }
 
 @Composable
@@ -773,54 +807,33 @@ private fun EffectsPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
     SliderRow("Vignette", grade.vignette, 0f..100f) { gradeState.value = grade.copy(vignette = it) }
     SliderRow("Fade", grade.fade, 0f..100f) { gradeState.value = grade.copy(fade = it) }
+    SliderRow("Grain", grade.grain, 0f..100f) { gradeState.value = grade.copy(grain = it) }
+    SliderRow("Glow", grade.glow, 0f..100f) { gradeState.value = grade.copy(glow = it) }
+    SliderRow("Chromatic aberration", grade.chroma, 0f..100f) { gradeState.value = grade.copy(chroma = it) }
+    SliderRow("Blur", grade.blurFx, 0f..100f) { gradeState.value = grade.copy(blurFx = it) }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CurvesPanel(
     curvesState: MutableState<Map<String, List<Offset>>>,
-    channelState: MutableState<String>,
     onDraggingChange: (Boolean) -> Unit
 ) {
     val curves = curvesState.value
-    val channel = channelState.value
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(top = 12.dp)
-            .horizontalScroll(rememberScrollState())
-    ) {
-        CurveChannels.forEach { name ->
-            AssistChip(
-                onClick = { channelState.value = name },
-                label = { Text(name) },
-                colors = if (name == channel) {
-                    AssistChipDefaults.assistChipColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        labelColor = MaterialTheme.colorScheme.onPrimary
-                    )
-                } else {
-                    AssistChipDefaults.assistChipColors()
-                },
-                modifier = Modifier.padding(end = 8.dp)
-            )
-        }
-    }
     Box(modifier = Modifier.padding(top = 12.dp)) {
         CurveEditor(
-            channel = channel,
-            points = curves[channel] ?: defaultCurvePoints(),
+            channel = "Master",
+            points = curves["Master"] ?: defaultCurvePoints(),
             onPointsChange = { updated ->
-                curvesState.value = curvesState.value + (channel to updated)
+                curvesState.value = curvesState.value + ("Master" to updated)
             },
             onReset = {
-                curvesState.value = curvesState.value + (channel to defaultCurvePoints())
+                curvesState.value = curvesState.value + ("Master" to defaultCurvePoints())
             },
             onDraggingChange = onDraggingChange
         )
     }
     Text(
-        text = "Drag points to shape the curve. Double-tap to reset this channel.",
+        text = "Tone curve (luma) — drag points. Double-tap to reset.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(top = 8.dp)
@@ -838,7 +851,6 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     // slider/curve drag recomposes just that panel — not the whole editor.
     val gradeState = remember { mutableStateOf(GradeState()) }
     val curvesState = remember { mutableStateOf(defaultCurves()) }
-    val curveChannelState = remember { mutableStateOf("Master") }
     var lutUri by remember { mutableStateOf<Uri?>(null) }
     var lutName by remember { mutableStateOf<String?>(null) }
     var lutData by remember { mutableStateOf<LutData?>(null) }
@@ -933,16 +945,17 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
             lutError = null
         } else {
             lutName = withContext(Dispatchers.IO) { queryDisplayName(context, uri) }
-            val parsed = withContext(Dispatchers.IO) {
+            val result = withContext(Dispatchers.IO) {
                 try {
-                    context.contentResolver.openInputStream(uri)?.use { parseCubeLut(it) }
+                    context.contentResolver.openInputStream(uri)?.use { parseCubeLutDetailed(it) }
                 } catch (e: Exception) {
-                    null
+                    null to "Could not open that file (${e.message ?: "unknown error"})."
                 }
             }
+            val parsed = result?.first
             if (parsed == null) {
                 lutData = null
-                lutError = "Could not read that file as a .cube LUT."
+                lutError = result?.second ?: "Could not read that file as a .cube LUT."
             } else {
                 lutData = parsed
                 lutError = null
@@ -977,13 +990,16 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
         storedRatio
     }
 
-    // Collapsed: video takes most of the screen. Expanded: the controls
-    // panel grows and pushes the video up into a smaller area.
-    val videoWeight by animateFloatAsState(
-        targetValue = if (controlsExpanded) 1f else 2.4f,
-        animationSpec = tween(320),
-        label = "videoWeight"
-    )
+    // Collapsed: video takes most of the screen. Expanded: the panel owns
+    // the bottom and grows (video shrinks) the further it is scrolled.
+    val panelScroll = rememberScrollState()
+    LaunchedEffect(selectedTab) { panelScroll.scrollTo(0) }
+    val scrollFraction = (panelScroll.value / 600f).coerceIn(0f, 1f)
+    val videoWeight = if (controlsExpanded) {
+        1.35f + (0.5f - 1.35f) * scrollFraction
+    } else {
+        2.4f
+    }
     LaunchedEffect(videoWeight) {
         glViewHolder[0]?.requestRender()
     }
@@ -1030,7 +1046,6 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                     Box(
                         modifier = Modifier
                             .size(videoWidth, videoHeight)
-                            .clip(MaterialTheme.shapes.extraLarge)
                             .background(Color.Black)
                     ) {
                         AndroidView(
@@ -1096,30 +1111,21 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                         .fillMaxSize()
                         .padding(16.dp)
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = selectedTab,
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.SemiBold
-                        )
-                        Spacer(Modifier.weight(1f))
-                        TextButton(onClick = { controlsExpanded = false }) {
-                            Text("Collapse")
-                        }
-                    }
+                    Text(
+                        text = selectedTab,
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
                     if (selectedTab == "Curves") {
                         // The curve canvas lives outside any scrollable so
                         // dragging points can never be stolen by scrolling.
-                        CurvesPanel(curvesState, curveChannelState) { curveDragging = it }
+                        CurvesPanel(curvesState) { curveDragging = it }
                     } else {
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
                             .verticalScroll(
-                                rememberScrollState(),
+                                panelScroll,
                                 enabled = !curveDragging
                             )
                     ) {

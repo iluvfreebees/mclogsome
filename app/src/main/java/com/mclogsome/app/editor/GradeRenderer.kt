@@ -242,6 +242,14 @@ class GradeRenderer(
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)
         uniform1f("uFade", u.fade)
+        uniform1f("uHueShift", u.hueShift)
+        uniform1f("uTextureAmt", u.texture)
+        uniform1f("uDehaze", u.dehaze)
+        uniform1f("uGrain", u.grain)
+        uniform1f("uGlow", u.glow)
+        uniform1f("uChroma", u.chroma)
+        uniform1f("uBlurFx", u.blurFx)
+        uniform1f("uTime", (System.nanoTime() / 1_000_000_000f))
         uniform1f("uLutIntensity", u.lutIntensity)
         uniform1f("uHasLut", if (hasLut) 1f else 0f)
 
@@ -418,6 +426,14 @@ class GradeRenderer(
             uniform float uClarity;
             uniform float uVignette;
             uniform float uFade;
+            uniform float uHueShift;
+            uniform float uTextureAmt;
+            uniform float uDehaze;
+            uniform float uGrain;
+            uniform float uGlow;
+            uniform float uChroma;
+            uniform float uBlurFx;
+            uniform float uTime;
             uniform float uLutIntensity;
             uniform float uHasLut;
 
@@ -463,17 +479,28 @@ class GradeRenderer(
         private fun fragmentMainBody(): String = """
             void main() {
                 vec3 color = sampleVideo(vUv);
-
-                // Denoise first, before grading amplifies the noise.
-                if (uDenoise > 0.5) {
-                    vec3 denoised = edgePreservingBlur(color);
-                    color = mix(color, denoised, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
+                if (uChroma > 0.5) {
+                    vec2 dir = (vUv - 0.5) * uChroma * 0.0004;
+                    color.r = sampleVideo(vUv + dir).r;
+                    color.b = sampleVideo(vUv - dir).b;
                 }
-                if (uColorDenoise > 0.5) {
+
+                // Denoise first, before grading amplifies the noise. The
+                // same edge-preserving blur feeds denoise / color denoise /
+                // the artistic blur effect.
+                if (uDenoise > 0.5 || uColorDenoise > 0.5 || uBlurFx > 0.5) {
                     vec3 blurred = edgePreservingBlur(color);
-                    float l = max(luma(color), 0.001);
-                    vec3 chromaOnly = blurred * (l / max(luma(blurred), 0.001));
-                    color = mix(color, chromaOnly, clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.8);
+                    if (uDenoise > 0.5) {
+                        color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
+                    }
+                    if (uColorDenoise > 0.5) {
+                        float l = max(luma(color), 0.001);
+                        vec3 chromaOnly = blurred * (l / max(luma(blurred), 0.001));
+                        color = mix(color, chromaOnly, clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.8);
+                    }
+                    if (uBlurFx > 0.5) {
+                        color = mix(color, blurred, clamp(uBlurFx / 100.0, 0.0, 1.0) * 0.85);
+                    }
                 }
 
                 // Exposure + white balance.
@@ -497,11 +524,12 @@ class GradeRenderer(
                 float contrastFactor = 1.0 + uContrast * 0.01;
                 color = (color - 0.18) * contrastFactor + 0.18;
 
-                // Curves (per-channel RGB through the baked curve texture).
-                float cr = texture(uCurve, vec2(clamp(color.r, 0.0, 1.0), 0.5)).r;
-                float cg = texture(uCurve, vec2(clamp(color.g, 0.0, 1.0), 0.5)).g;
-                float cb = texture(uCurve, vec2(clamp(color.b, 0.0, 1.0), 0.5)).b;
-                color = vec3(cr, cg, cb);
+                // Tone curve on luminance only (Lightroom-style): remap
+                // luma through the curve and scale color to match, which
+                // preserves hue ratios instead of shifting channels.
+                float lumC = luma(color);
+                float mappedLum = texture(uCurve, vec2(clamp(lumC, 0.0, 1.0), 0.5)).r;
+                color *= (lumC > 0.001) ? (mappedLum / lumC) : 1.0;
 
                 // Saturation + vibrance.
                 float l2 = luma(color);
@@ -511,20 +539,64 @@ class GradeRenderer(
                 float satMask = clamp(1.0 - abs(color.r - color.g) - abs(color.g - color.b), 0.0, 1.0);
                 color = mix(color, mix(vec3(luma(color)), color, 1.0 + vibranceAmt), 0.4 + 0.6 * satMask);
 
-                // Detail: local contrast (clarity) + unsharp mask (sharpness).
-                if (uClarity > 0.5 || uSharpness > 0.5) {
+                // Hue rotation in YIQ space (luma preserved).
+                if (abs(uHueShift) > 0.5) {
+                    float ang = uHueShift * 0.0314159;
+                    float cosA = cos(ang);
+                    float sinA = sin(ang);
+                    float yy = 0.299 * color.r + 0.587 * color.g + 0.114 * color.b;
+                    float ii = 0.596 * color.r - 0.274 * color.g - 0.322 * color.b;
+                    float qq = 0.211 * color.r - 0.523 * color.g + 0.312 * color.b;
+                    float ir = ii * cosA - qq * sinA;
+                    float qr = ii * sinA + qq * cosA;
+                    color.r = yy + 0.956 * ir + 0.619 * qr;
+                    color.g = yy - 0.272 * ir - 0.647 * qr;
+                    color.b = yy - 1.106 * ir + 1.703 * qr;
+                }
+
+                // Detail: texture (fine local contrast), clarity (coarse
+                // local contrast), sharpness (unsharp mask), dehaze.
+                if (uTextureAmt > 0.5 || uSharpness > 0.5) {
                     vec3 nearBlur = (
                         sampleVideo(vUv + vec2(uTexel.x, 0.0)) +
                         sampleVideo(vUv - vec2(uTexel.x, 0.0)) +
                         sampleVideo(vUv + vec2(0.0, uTexel.y)) +
                         sampleVideo(vUv - vec2(0.0, uTexel.y))
                     ) * 0.25;
-                    if (uClarity > 0.5) {
-                        color += (color - nearBlur) * uClarity * 0.012;
+                    if (uTextureAmt > 0.5) {
+                        color += (color - nearBlur) * uTextureAmt * 0.02;
                     }
                     if (uSharpness > 0.5) {
                         color += (color - nearBlur) * uSharpness * 0.02;
                     }
+                }
+                if (uClarity > 0.5) {
+                    vec3 farBlur = (
+                        sampleVideo(vUv + vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(vUv - vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(vUv + vec2(0.0, uTexel.y * 3.0)) +
+                        sampleVideo(vUv - vec2(0.0, uTexel.y * 3.0))
+                    ) * 0.25;
+                    color += (color - farBlur) * uClarity * 0.012;
+                }
+                if (uDehaze > 0.5) {
+                    float dh = clamp(uDehaze / 100.0, 0.0, 1.0);
+                    color = (color - 0.45) * (1.0 + dh * 0.6) + 0.45;
+                    float ld = luma(color);
+                    color = mix(vec3(ld), color, 1.0 + dh * 0.35);
+                    color *= 1.0 - dh * 0.18 * (1.0 - ld);
+                }
+
+                // Glow: bleed blurred highlights back into the image.
+                if (uGlow > 0.5) {
+                    vec3 nearBlur2 = (
+                        sampleVideo(vUv + vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(vUv - vec2(uTexel.x * 3.0, 0.0)) +
+                        sampleVideo(vUv + vec2(0.0, uTexel.y * 3.0)) +
+                        sampleVideo(vUv - vec2(0.0, uTexel.y * 3.0))
+                    ) * 0.25;
+                    float hl = smoothstep(0.55, 1.0, luma(color));
+                    color += nearBlur2 * hl * uGlow * 0.012;
                 }
 
                 // Fade + vignette last.
@@ -539,6 +611,14 @@ class GradeRenderer(
                     float vig = clamp(uVignette / 100.0, 0.0, 1.0);
                     float factor = 1.0 - vig * smoothstep(0.45, 0.95, d * 1.4) * 0.85;
                     color *= factor;
+                }
+
+                // Film grain (animated per frame, stronger in shadows).
+                if (uGrain > 0.5) {
+                    vec2 gUv = vUv * vec2(1920.0, 1080.0) + vec2(fract(uTime * 13.7) * 91.0);
+                    float hash = fract(sin(dot(gUv, vec2(12.9898, 78.233))) * 43758.5453);
+                    float shadowMask = 1.0 - luma(color) * 0.6;
+                    color += (hash - 0.5) * uGrain * 0.0022 * shadowMask;
                 }
 
                 outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
