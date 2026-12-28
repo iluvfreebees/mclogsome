@@ -37,6 +37,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -48,6 +49,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -97,6 +99,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -255,10 +258,14 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
             val v = o.optDouble(name, default.toDouble())
             return v.toFloat()
         }
+        val flareValue = o.optDouble("flare", o.optDouble("streaks", 0.0)).toFloat()
         val grade = GradeState(
             exposure = f("exposure"),
             contrast = f("contrast"),
+            midtones = f("midtones"),
+            pivot = f("pivot"),
             highlights = f("highlights"),
+            hlCompression = f("hlCompression"),
             shadows = f("shadows"),
             whites = f("whites"),
             blacks = f("blacks"),
@@ -279,11 +286,11 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
             grainRoughness = f("grainRoughness", 50f),
             bloom = f("bloom"),
             bloomTemp = f("bloomTemp"),
-            streaks = f("streaks"),
-            streakLength = f("streakLength", 50f),
-            streakSoftness = f("streakSoftness", 50f),
-            streakSharpness = f("streakSharpness", 50f),
-            streakTemp = f("streakTemp"),
+            flare = flareValue,
+            flareLength = f("flareLength", f("streakLength", 50f)),
+            flareSoftness = f("flareSoftness", f("streakSoftness", 50f)),
+            flareSharpness = f("flareSharpness", f("streakSharpness", 50f)),
+            flareTemp = f("flareTemp", f("streakTemp")),
             chroma = f("chroma"),
             blurFx = f("blurFx"),
             lutIntensity = f("lutIntensity", 100f)
@@ -362,6 +369,8 @@ private fun saveSession(
     val o = JSONObject()
     o.put("exposure", grade.exposure.toDouble())
     o.put("contrast", grade.contrast.toDouble())
+    o.put("midtones", grade.midtones.toDouble())
+    o.put("pivot", grade.pivot.toDouble())
     o.put("highlights", grade.highlights.toDouble())
     o.put("shadows", grade.shadows.toDouble())
     o.put("whites", grade.whites.toDouble())
@@ -383,11 +392,12 @@ private fun saveSession(
     o.put("grainRoughness", grade.grainRoughness.toDouble())
     o.put("bloom", grade.bloom.toDouble())
     o.put("bloomTemp", grade.bloomTemp.toDouble())
-    o.put("streaks", grade.streaks.toDouble())
-    o.put("streakLength", grade.streakLength.toDouble())
-    o.put("streakSoftness", grade.streakSoftness.toDouble())
-    o.put("streakSharpness", grade.streakSharpness.toDouble())
-    o.put("streakTemp", grade.streakTemp.toDouble())
+    o.put("hlCompression", grade.hlCompression.toDouble())
+    o.put("flare", grade.flare.toDouble())
+    o.put("flareLength", grade.flareLength.toDouble())
+    o.put("flareSoftness", grade.flareSoftness.toDouble())
+    o.put("flareSharpness", grade.flareSharpness.toDouble())
+    o.put("flareTemp", grade.flareTemp.toDouble())
     o.put("chroma", grade.chroma.toDouble())
     o.put("blurFx", grade.blurFx.toDouble())
     o.put("lutIntensity", grade.lutIntensity.toDouble())
@@ -830,7 +840,7 @@ private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
 }
 
 private val ToolTabs = listOf(
-    "LUTs", "Light", "Color", "HSL", "Curves", "Detail", "Denoise", "Crop", "Effects"
+    "LUTs", "Light", "Color", "HSL", "Curves", "Detail", "Effects", "Denoise", "Crop"
 )
 
 private val ToolIcons: Map<String, Int> = mapOf(
@@ -891,9 +901,12 @@ private fun ThinSlider(
     resetValue: Float,
     onValueChange: (Float) -> Unit,
     modifier: Modifier = Modifier,
-    showTrack: Boolean = true
+    showTrack: Boolean = true,
+    onGestureEnd: (Float) -> Unit = {}
 ) {
     val currentOnChange by rememberUpdatedState(onValueChange)
+    val currentOnGestureEnd by rememberUpdatedState(onGestureEnd)
+    val currentValue by rememberUpdatedState(value)
     val trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.55f)
     val activeColor = MaterialTheme.colorScheme.primary
     val thumbColor = MaterialTheme.colorScheme.primary
@@ -954,6 +967,7 @@ private fun ThinSlider(
                             if (now - lastTapMs < 300) {
                                 lastTapMs = 0L
                                 currentOnChange(resetValue)
+                                currentOnGestureEnd(resetValue)
                                 down.consume()
                                 while (true) {
                                     val e = awaitPointerEvent(PointerEventPass.Main)
@@ -974,6 +988,7 @@ private fun ThinSlider(
                             var lastPos = down.position
                             var decided = false
                             var horizontal = false
+                            var emitted = currentValue
                             while (true) {
                                 val event = awaitPointerEvent(PointerEventPass.Main)
                                 val change = event.changes.firstOrNull { it.id == down.id } ?: break
@@ -989,16 +1004,22 @@ private fun ThinSlider(
                                     } else if (adx > viewConfiguration.touchSlop && adx >= ady) {
                                         decided = true
                                         horizontal = true
-                                        currentOnChange(valueAt(change.position.x))
+                                        emitted = valueAt(change.position.x)
+                                        currentOnChange(emitted)
                                         change.consume()
                                     }
                                 } else if (horizontal) {
-                                    currentOnChange(valueAt(change.position.x))
+                                    emitted = valueAt(change.position.x)
+                                    currentOnChange(emitted)
                                     change.consume()
                                 }
                                 if (!change.pressed) {
                                     if (!decided) {
-                                        currentOnChange(valueAt(change.position.x))
+                                        val tapValue = valueAt(change.position.x)
+                                        currentOnChange(tapValue)
+                                        currentOnGestureEnd(tapValue)
+                                    } else if (horizontal) {
+                                        currentOnGestureEnd(emitted)
                                     }
                                     break
                                 }
@@ -1227,13 +1248,14 @@ private fun PlaybackControls(player: ExoPlayer) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 8.dp),
+            .padding(top = 2.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         IconButton(
             onClick = {
                 if (player.isPlaying) player.pause() else player.play()
-            }
+            },
+            modifier = Modifier.size(40.dp)
         ) {
             if (isPlaying) {
                 Icon(
@@ -1249,15 +1271,16 @@ private fun PlaybackControls(player: ExoPlayer) {
                 )
             }
         }
-        Slider(
-            value = scrubPos ?: positionMs.toFloat(),
+        ThinSlider(
+            value = (scrubPos ?: positionMs.toFloat())
+                .coerceIn(0f, durationMs.toFloat().coerceAtLeast(1f)),
+            valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+            resetValue = 0f,
             onValueChange = { scrubPos = it },
-            onValueChangeFinished = {
-                scrubPos?.let { player.seekTo(it.toLong()) }
+            onGestureEnd = { endValue ->
+                player.seekTo(endValue.toLong())
                 scrubPos = null
             },
-            valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-            enabled = durationMs > 0,
             modifier = Modifier.weight(1f)
         )
         val shownMs = scrubPos?.toLong() ?: positionMs
@@ -1625,17 +1648,30 @@ private fun LightPanel(gradeState: MutableState<GradeState>) {
     )
     SliderRow("Contrast", grade.contrast, -100f..100f) { gradeState.value = grade.copy(contrast = it) }
     SliderRow("Highlights", grade.highlights, -100f..100f) { gradeState.value = grade.copy(highlights = it) }
+    SliderRow("Highlight compression", grade.hlCompression, 0f..100f) {
+        gradeState.value = grade.copy(hlCompression = it)
+    }
     SliderRow("Shadows", grade.shadows, -100f..100f) { gradeState.value = grade.copy(shadows = it) }
     SliderRow("Whites", grade.whites, -100f..100f) { gradeState.value = grade.copy(whites = it) }
     SliderRow("Blacks", grade.blacks, -100f..100f) { gradeState.value = grade.copy(blacks = it) }
-    SliderRow("Temperature", grade.temperature, -100f..100f) { gradeState.value = grade.copy(temperature = it) }
-    SliderRow("Tint", grade.tint, -100f..100f) { gradeState.value = grade.copy(tint = it) }
+    SliderRow("Midtones", grade.midtones, -100f..100f) { gradeState.value = grade.copy(midtones = it) }
+    SliderRow(
+        label = "Pivot",
+        value = grade.pivot,
+        valueRange = -45f..45f,
+        format = { "%.2f".format(0.5f + it / 100f) }
+    ) { gradeState.value = grade.copy(pivot = it) }
 }
 
 @Composable
 private fun ColorPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
     TempSliderRow(value = grade.temperature) { gradeState.value = grade.copy(temperature = it) }
+    TempSliderRow(
+        label = "Tint",
+        colors = listOf(Color(0xFF4CAF50), Color.White, Color(0xFFE04090)),
+        value = grade.tint
+    ) { gradeState.value = grade.copy(tint = it) }
     SliderRow("Saturation", grade.saturation, -100f..100f) { gradeState.value = grade.copy(saturation = it) }
     SliderRow("Vibrance", grade.vibrance, -100f..100f) { gradeState.value = grade.copy(vibrance = it) }
     SliderRow("Hue shift", grade.hueShift, -100f..100f) { gradeState.value = grade.copy(hueShift = it) }
@@ -1742,24 +1778,24 @@ private fun EffectsPanel(gradeState: MutableState<GradeState>) {
         }
     }
     ExpandableEffectRow(
-        title = "Light streaks",
-        value = grade.streaks,
+        title = "Lens flare",
+        value = grade.flare,
         valueRange = 0f..100f,
         expanded = streaksOpen,
         onToggle = { streaksOpen = !streaksOpen },
-        onValueChange = { gradeState.value = grade.copy(streaks = it) }
+        onValueChange = { gradeState.value = grade.copy(flare = it) }
     ) {
-        SliderRow("Length", grade.streakLength, 0f..100f) {
-            gradeState.value = grade.copy(streakLength = it)
+        SliderRow("Length", grade.flareLength, 0f..100f) {
+            gradeState.value = grade.copy(flareLength = it)
         }
-        SliderRow("Softness", grade.streakSoftness, 0f..100f) {
-            gradeState.value = grade.copy(streakSoftness = it)
+        SliderRow("Softness", grade.flareSoftness, 0f..100f) {
+            gradeState.value = grade.copy(flareSoftness = it)
         }
-        SliderRow("Sharpness", grade.streakSharpness, 0f..100f) {
-            gradeState.value = grade.copy(streakSharpness = it)
+        SliderRow("Sharpness", grade.flareSharpness, 0f..100f) {
+            gradeState.value = grade.copy(flareSharpness = it)
         }
-        TempSliderRow(label = "Streak temperature", value = grade.streakTemp) {
-            gradeState.value = grade.copy(streakTemp = it)
+        TempSliderRow(label = "Flare temperature", value = grade.flareTemp) {
+            gradeState.value = grade.copy(flareTemp = it)
         }
     }
     ExpandableEffectRow(
@@ -1788,6 +1824,13 @@ private fun EffectsPanel(gradeState: MutableState<GradeState>) {
 @Composable
 private fun TempSliderRow(
     label: String = "Temperature",
+    colors: List<Color> = listOf(
+        Color(0xFF4A90D9),
+        Color(0xFFBFE3FF),
+        Color.White,
+        Color(0xFFFFD9A0),
+        Color(0xFFF2994A)
+    ),
     value: Float,
     onValueChange: (Float) -> Unit
 ) {
@@ -1799,9 +1842,9 @@ private fun TempSliderRow(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(text = label, style = MaterialTheme.typography.bodyMedium)
-            val signed = "%.0f".format(value)
+            val kelvin = (5500f + value * 35f).toInt().coerceIn(2000, 9000)
             Text(
-                text = if (value > 0f) "+$signed" else signed,
+                text = "${kelvin}K",
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -1817,17 +1860,7 @@ private fun TempSliderRow(
                     .height(6.dp)
                     .align(Alignment.Center)
                     .clip(RoundedCornerShape(3.dp))
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(
-                                Color(0xFF4A90D9),
-                                Color(0xFFBFE3FF),
-                                Color.White,
-                                Color(0xFFFFD9A0),
-                                Color(0xFFF2994A)
-                            )
-                        )
-                    )
+                    .background(Brush.horizontalGradient(colors))
             )
             ThinSlider(
                 value = value,
@@ -2570,16 +2603,9 @@ private fun EditorScreen(
     } else {
         2.4f
     }
-    val animatedVideoWeight by animateFloatAsState(
-        targetValue = targetVideoWeight,
-        animationSpec = tween(240),
-        label = "videoWeight"
-    )
-    // While the handle is being dragged the video follows the finger 1:1
-    // (no tween lag); the animation only settles expand/collapse snaps.
-    val videoWeight = handleFraction?.let { dragFraction ->
-        2.4f + (0.55f - 2.4f) * dragFraction
-    } ?: animatedVideoWeight
+    // Direct weight (no tween): an animated weight here was collapsing
+    // the video to zero height on sentinel targets during scroll.
+    val videoWeight = targetVideoWeight
     LaunchedEffect(videoWeight) {
         glViewHolder[0]?.requestRender()
     }
@@ -2730,13 +2756,12 @@ private fun EditorScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
-            Box(
+            BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(videoWeight),
                 contentAlignment = Alignment.Center
             ) {
-                BoxWithConstraints {
                     val videoWidth = minOf(maxWidth, maxHeight * ratio)
                     val videoHeight = videoWidth / ratio
                     Box(
@@ -2749,7 +2774,7 @@ private fun EditorScreen(
                                         // Hold for a full second before the
                                         // original frame shows (with a haptic
                                         // thock); quick taps do nothing.
-                                        val releasedEarly = withTimeoutOrNull(1000) {
+                                        val releasedEarly = withTimeoutOrNull(500) {
                                             tryAwaitRelease()
                                         }
                                         if (releasedEarly == null) {
@@ -2762,6 +2787,28 @@ private fun EditorScreen(
                                         }
                                     }
                                 )
+                            }
+                            .pointerInput(Unit) {
+                                detectTransformGestures { centroid, pan, zoom, _ ->
+                                    val current = cropState.value
+                                    if (zoom != 1f) {
+                                        val newZoom = (current.zoom * zoom).coerceIn(1f, 4f)
+                                        cropState.value = current.copy(
+                                            zoom = newZoom,
+                                            panX = if (newZoom <= 1.01f) 0f else {
+                                                (current.panX + pan.x / 300f).coerceIn(-100f, 100f)
+                                            },
+                                            panY = if (newZoom <= 1.01f) 0f else {
+                                                (current.panY + pan.y / 300f).coerceIn(-100f, 100f)
+                                            }
+                                        )
+                                    } else if (current.zoom > 1.01f && pan != Offset.Zero) {
+                                        cropState.value = current.copy(
+                                            panX = (current.panX + pan.x / 300f).coerceIn(-100f, 100f),
+                                            panY = (current.panY + pan.y / 300f).coerceIn(-100f, 100f)
+                                        )
+                                    }
+                                }
                             }
                     ) {
                         AndroidView(
@@ -2779,7 +2826,6 @@ private fun EditorScreen(
                         )
 
                     }
-                }
             }
 
             PlaybackControls(player)
@@ -2828,6 +2874,11 @@ private fun EditorScreen(
                 )
             }
 
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(58.dp)
+            ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2849,6 +2900,36 @@ private fun EditorScreen(
                         }
                     )
                 }
+            }
+            // Edge fades hint that more tabs are off-screen.
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .width(36.dp)
+                    .fillMaxHeight()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.background,
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(36.dp)
+                    .fillMaxHeight()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                MaterialTheme.colorScheme.background
+                            )
+                        )
+                    )
+            )
             }
 
             AnimatedVisibility(

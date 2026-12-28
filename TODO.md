@@ -18,6 +18,13 @@
 - [x] HSL color wheels: Shadows/Midtones/Highlights stacked vertically, big wheels, per-wheel Intensity + Luminance sliders
 - [x] Bloom + Light streaks effects
 - [x] Temperature slider at the top of the Color tab with visible warmth gradient
+- [x] Effects rework: Glow/Fade removed, Bloom threshold+gain fixed, Lens flare replaces Light streaks, Bloom/Streak temperature sub-sliders, Grain size/roughness
+- [x] Midtones + Pivot + Highlight compression in Light; Temperature/Tint moved out of Light to Color (Tint gradient, Kelvin readout)
+- [x] Clarity/Texture/Sharpness reworked per Adobe model (midtone local contrast, thresholded unsharp)
+- [x] Denoise preview-scale radius so it is visible in preview
+- [x] Pinch zoom on video (pinch back out returns to original framing)
+- [x] Drag handle above tabs (drag down collapse / up expand, follows finger 1:1)
+- [x] Hold video 0.5s for original frame with haptic, no label
 
 ## Recently done
 

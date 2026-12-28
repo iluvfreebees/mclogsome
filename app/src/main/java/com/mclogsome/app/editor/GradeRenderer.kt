@@ -281,6 +281,9 @@ class GradeRenderer(
 
         uniform1f("uExposure", u.exposure)
         uniform1f("uContrast", u.contrast)
+        uniform1f("uMidtones", u.midtones)
+        uniform1f("uPivot", 0.5f + u.pivot / 100f)
+        uniform1f("uHlCompression", u.hlCompression)
         uniform1f("uHighlights", u.highlights)
         uniform1f("uShadows", u.shadows)
         uniform1f("uWhites", u.whites)
@@ -302,11 +305,12 @@ class GradeRenderer(
         uniform1f("uGrainRoughness", u.grainRoughness)
         uniform1f("uBloom", u.bloom)
         uniform1f("uBloomTemp", u.bloomTemp)
-        uniform1f("uStreaks", u.streaks)
-        uniform1f("uStreakLength", u.streakLength)
-        uniform1f("uStreakSoftness", u.streakSoftness)
-        uniform1f("uStreakSharpness", u.streakSharpness)
-        uniform1f("uStreakTemp", u.streakTemp)
+        uniform1f("uFlare", u.flare)
+        uniform1f("uFlareLength", u.flareLength)
+        uniform1f("uFlareSoftness", u.flareSoftness)
+        uniform1f("uFlareSharpness", u.flareSharpness)
+        uniform1f("uFlareTemp", u.flareTemp)
+        uniform1f("uDenoiseRadius", maxOf(1f, frameWidth.toFloat() / boxWidth.coerceAtLeast(1).toFloat()))
         uniform3f("uTintShadow", tintShadow)
         uniform3f("uTintMid", tintMid)
         uniform3f("uTintHigh", tintHigh)
@@ -493,10 +497,14 @@ class GradeRenderer(
             uniform sampler2D uCurve;
             uniform mat4 uTexMatrix;
             uniform vec2 uTexel;
+            uniform float uDenoiseRadius;
             uniform int uRotStep;
 
             uniform float uExposure;
             uniform float uContrast;
+            uniform float uMidtones;
+            uniform float uPivot;
+            uniform float uHlCompression;
             uniform float uHighlights;
             uniform float uShadows;
             uniform float uWhites;
@@ -518,11 +526,11 @@ class GradeRenderer(
             uniform float uGrainRoughness;
             uniform float uBloom;
             uniform float uBloomTemp;
-            uniform float uStreaks;
-            uniform float uStreakLength;
-            uniform float uStreakSoftness;
-            uniform float uStreakSharpness;
-            uniform float uStreakTemp;
+            uniform float uFlare;
+            uniform float uFlareLength;
+            uniform float uFlareSoftness;
+            uniform float uFlareSharpness;
+            uniform float uFlareTemp;
             uniform vec3 uTintShadow;
             uniform vec3 uTintMid;
             uniform vec3 uTintHigh;
@@ -570,7 +578,7 @@ class GradeRenderer(
                 for (int dx = -1; dx <= 1; dx++) {
                     for (int dy = -1; dy <= 1; dy++) {
                         if (dx == 0 && dy == 0) continue;
-                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel);
+                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius);
                         float dist = length(s - center);
                         float w = exp(-dist * dist * 90.0);
                         sum += s * w;
@@ -725,6 +733,28 @@ class GradeRenderer(
                 float contrastFactor = 1.0 + uContrast * 0.01;
                 color = (color - 0.18) * contrastFactor + 0.18;
 
+                // Midtones gamma around the pivot luminance (Levels-style):
+                // the pivot point itself stays fixed, tones either side of
+                // it are lifted/darkened by the gamma exponent.
+                if (abs(uMidtones) > 0.5) {
+                    float piv = clamp(uPivot, 0.05, 0.95);
+                    float lumM = luma(color);
+                    float gammaExp = exp2(-uMidtones * 0.011);
+                    float mapped = piv * pow(max(lumM, 0.0001) / piv, gammaExp);
+                    color *= (lumM > 0.001) ? (mapped / lumM) : 1.0;
+                }
+
+                // Highlight compression: soft-knee roll-off above the knee
+                // to recover detail instead of clipping to white.
+                if (uHlCompression > 0.5) {
+                    float lumH = luma(color);
+                    float knee = 0.7;
+                    float excess = max(lumH - knee, 0.0);
+                    float amt = uHlCompression / 100.0;
+                    float newLum = lumH - amt * excess * excess * 1.6;
+                    color *= (lumH > 0.001) ? max(newLum, 0.0) / lumH : 1.0;
+                }
+
                 // Tone curve on luminance only (Lightroom-style): remap
                 // luma through the curve and scale color to match, which
                 // preserves hue ratios instead of shifting channels.
@@ -766,8 +796,12 @@ class GradeRenderer(
                 float gradeLum = (uGradeLumShadow * wShadow + uGradeLumMid * wMid + uGradeLumHigh * wHigh) / 100.0;
                 color *= 1.0 + gradeLum * 0.5;
 
-                // Detail: texture (fine local contrast), clarity (coarse
-                // local contrast), sharpness (unsharp mask), dehaze.
+                // Detail, per Adobe's model:
+                // - Texture: fine surface detail (small radius), tonality unchanged.
+                // - Clarity: midtone local contrast at a larger scale; negative
+                //   blends toward the wide blur, softening edges (dreamy).
+                // - Sharpness: fine-edge unsharp mask with a detail threshold
+                //   so flat areas and noise aren't sharpened.
                 if (abs(uTextureAmt) > 0.5 || abs(uSharpness) > 0.5) {
                     vec3 nearBlur = (
                         sampleVideo(baseUv + vec2(uTexel.x, 0.0)) +
@@ -775,21 +809,45 @@ class GradeRenderer(
                         sampleVideo(baseUv + vec2(0.0, uTexel.y)) +
                         sampleVideo(baseUv - vec2(0.0, uTexel.y))
                     ) * 0.25;
+                    vec3 diff = color - nearBlur;
                     if (abs(uTextureAmt) > 0.5) {
-                        color += (color - nearBlur) * uTextureAmt * 0.02;
+                        if (uTextureAmt > 0.0) {
+                            color += diff * uTextureAmt * 0.016;
+                        } else {
+                            color = mix(color, nearBlur, clamp(-uTextureAmt / 100.0, 0.0, 1.0) * 0.8);
+                        }
                     }
                     if (abs(uSharpness) > 0.5) {
-                        color += (color - nearBlur) * uSharpness * 0.02;
+                        float gate = smoothstep(0.015, 0.06, abs(luma(diff)));
+                        if (uSharpness > 0.0) {
+                            color += diff * (uSharpness * 0.02) * gate;
+                        } else {
+                            color = mix(color, nearBlur, clamp(-uSharpness / 100.0, 0.0, 1.0) * 0.85 * gate);
+                        }
                     }
                 }
                 if (abs(uClarity) > 0.5) {
-                    vec3 farBlur = (
-                        sampleVideo(baseUv + vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(baseUv - vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(baseUv + vec2(0.0, uTexel.y * 3.0)) +
-                        sampleVideo(baseUv - vec2(0.0, uTexel.y * 3.0))
-                    ) * 0.25;
-                    color += (color - farBlur) * uClarity * 0.012;
+                    vec3 wideBlur = color;
+                    float wr[3] = float[3](6.0, 18.0, 48.0);
+                    float wsum2 = 1.0;
+                    for (int i = 0; i < 3; i++) {
+                        float r = wr[i];
+                        wideBlur += sampleVideo(baseUv + vec2(uTexel.x * r, 0.0));
+                        wideBlur += sampleVideo(baseUv - vec2(uTexel.x * r, 0.0));
+                        wideBlur += sampleVideo(baseUv + vec2(0.0, uTexel.y * r));
+                        wideBlur += sampleVideo(baseUv - vec2(0.0, uTexel.y * r));
+                        wsum2 += 4.0;
+                    }
+                    wideBlur /= wsum2;
+                    float midMask = clamp(1.0 - abs(luma(color) - 0.5) * 2.0, 0.0, 1.0);
+                    float amt = uClarity / 100.0;
+                    if (amt > 0.0) {
+                        color += (color - wideBlur) * amt * 0.9 * (0.25 + 0.75 * midMask);
+                        float lc = luma(color);
+                        color = mix(vec3(lc), color, 1.0 + amt * 0.25 * midMask);
+                    } else {
+                        color = mix(color, wideBlur, clamp(-amt, 0.0, 1.0) * 0.75 * (0.25 + 0.75 * midMask));
+                    }
                 }
                 if (abs(uDehaze) > 0.5) {
                     float dh = clamp(uDehaze / 100.0, -1.0, 1.0);
@@ -823,26 +881,30 @@ class GradeRenderer(
                     color *= factor;
                 }
 
-                // Light streaks: anamorphic horizontal flare from sharp highlights.
-                // Length scales the taps, softness widens the falloff,
-                // sharpness raises the brightness threshold, temp tints it.
-                if (uStreaks > 0.5) {
-                    float lenScale = 0.2 + (uStreakLength / 100.0) * 2.8;
-                    float soft = uStreakSoftness / 100.0;
-                    float thr = mix(0.35, 0.8, uStreakSharpness / 100.0);
-                    float hlStreak = smoothstep(thr, thr + 0.3, luma(color));
+                // Lens flare: anamorphic horizontal streak from bright
+                // sources plus a faint mirrored ghost. Length scales the
+                // streak taps, softness widens the falloff, sharpness
+                // raises the brightness threshold, temp tints the flare.
+                if (uFlare > 0.5) {
+                    float lenScale = 0.2 + (uFlareLength / 100.0) * 2.8;
+                    float soft = uFlareSoftness / 100.0;
+                    float thr = mix(0.35, 0.8, uFlareSharpness / 100.0);
+                    float hlFlare = smoothstep(thr, thr + 0.3, luma(color));
                     vec3 streak = vec3(0.0);
                     float wSum = 0.0;
                     float offs[5] = float[5](6.0, 18.0, 48.0, 120.0, 260.0);
                     for (int i = 0; i < 5; i++) {
                         float w = exp(-float(i) * (1.7 - soft * 1.3));
                         float o = offs[i] * lenScale;
-                        streak += sampleVideo(baseUv + vec2(uTexel.x * o, 0.0)) * w;
-                        streak += sampleVideo(baseUv - vec2(uTexel.x * o, 0.0)) * w;
+                        streak += max(sampleVideo(baseUv + vec2(uTexel.x * o, 0.0)) - vec3(thr * 0.7), 0.0) * w;
+                        streak += max(sampleVideo(baseUv - vec2(uTexel.x * o, 0.0)) - vec3(thr * 0.7), 0.0) * w;
                         wSum += w * 2.0;
                     }
                     streak /= max(wSum, 0.001);
-                    color += streak * hlStreak * (uStreaks / 100.0) * 2.4 * tempTint(uStreakTemp);
+                    vec3 ghost = max(sampleVideo(vec2(1.0) - baseUv) - vec3(thr * 0.7), 0.0);
+                    vec3 flareTint = tempTint(uFlareTemp);
+                    color += streak * hlFlare * (uFlare / 100.0) * 2.6 * flareTint;
+                    color += ghost * (uFlare / 100.0) * 0.35 * flareTint;
                 }
 
                 // Letterbox bars (Fit mode) stay pure black after grading.
