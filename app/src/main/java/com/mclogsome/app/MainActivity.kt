@@ -1805,9 +1805,11 @@ private fun ColorWheel(
     val currentWheel by rememberUpdatedState(wheel)
     val currentOnChange by rememberUpdatedState(onChange)
     val currentOnSelect by rememberUpdatedState(onSelect)
+    val haptic = LocalHapticFeedback.current
+    var isDragging by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
-            .size(150.dp)
+            .size(176.dp)
             .clip(CircleShape)
             .then(
                 if (selected) {
@@ -1817,30 +1819,69 @@ private fun ColorWheel(
                 }
             )
             .pointerInput(Unit) {
-                fun applyPos(pos: Offset) {
-                    val dx = (pos.x - size.width / 2).toDouble()
-                    val dy = (pos.y - size.height / 2).toDouble()
-                    var hue = Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat()
-                    hue = (hue + 360f) % 360f
-                    hue = (hue + 90f) % 360f
-                    val dist = kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
-                    val sat = (dist / (minOf(size.width, size.height) / 2f)).coerceIn(0f, 1f) * 100f
-                    currentOnChange(currentWheel.copy(hue = hue, saturation = sat))
-                }
+                var lastTapMs = 0L
                 awaitPointerEventScope {
                     while (true) {
                         val down = awaitPointerEvent(PointerEventPass.Initial)
                             .changes.firstOrNull { it.changedToDown() } ?: continue
+                        val now = down.uptimeMillis
+                        if (now - lastTapMs < 300) {
+                            // Double-tap: reset this wheel (with a haptic thock).
+                            lastTapMs = 0L
+                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                            currentOnChange(ColorWheel())
+                            down.consume()
+                            while (true) {
+                                val e = awaitPointerEvent(PointerEventPass.Initial)
+                                val c = e.changes.firstOrNull { it.id == down.id }
+                                if (c == null || !c.pressed) break
+                                c.consume()
+                            }
+                            continue
+                        }
+                        lastTapMs = now
                         currentOnSelect()
-                        applyPos(down.position)
+                        val centerX = size.width / 2f
+                        val centerY = size.height / 2f
+                        val maxRadius = minOf(size.width, size.height) / 2f
+                        var spokeHue = currentWheel.hue
+                        var spokeCos = 0f
+                        var spokeSin = -1f
+                        var spokeLocked = false
+                        fun applyFinger(pos: Offset) {
+                            val dx = (pos.x - centerX).toDouble()
+                            val dy = (pos.y - centerY).toDouble()
+                            val dist = kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
+                            if (!spokeLocked || dist < maxRadius * 0.08f) {
+                                // New direction (or back at the centre): pick hue from angle.
+                                var hue = Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat()
+                                hue = (hue + 360f) % 360f
+                                hue = (hue + 90f) % 360f
+                                spokeHue = hue
+                                val rad = Math.toRadians((hue - 90).toDouble())
+                                spokeCos = kotlin.math.cos(rad).toFloat()
+                                spokeSin = kotlin.math.sin(rad).toFloat()
+                                spokeLocked = dist >= maxRadius * 0.08f
+                            }
+                            // Project the finger onto the locked spoke: only
+                            // distance along it changes, hue never drifts.
+                            val projected = dx.toFloat() * spokeCos + dy.toFloat() * spokeSin
+                            val sat = (projected / maxRadius).coerceIn(0f, 1f) * 100f
+                            currentOnChange(
+                                currentWheel.copy(hue = spokeHue, saturation = sat)
+                            )
+                        }
+                        isDragging = true
+                        applyFinger(down.position)
                         down.consume()
                         while (true) {
                             val e = awaitPointerEvent(PointerEventPass.Initial)
                             val c = e.changes.firstOrNull { it.id == down.id } ?: break
-                            applyPos(c.position)
+                            applyFinger(c.position)
                             c.consume()
                             if (!c.pressed) break
                         }
+                        isDragging = false
                     }
                 }
             }
@@ -1872,10 +1913,20 @@ private fun ColorWheel(
                 center.x + (kotlin.math.cos(angRad) * dotDist).toFloat(),
                 center.y + (kotlin.math.sin(angRad) * dotDist).toFloat()
             )
-            drawCircle(color = Color.White, radius = 8.dp.toPx(), center = dotPos)
+            if (wheel.saturation > 1f) {
+                // Dotted spoke line along the locked direction.
+                drawLine(
+                    color = Color.White.copy(alpha = if (isDragging) 0.85f else 0.35f),
+                    start = center,
+                    end = dotPos,
+                    strokeWidth = 1.5.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f))
+                )
+            }
+            drawCircle(color = Color.White, radius = 5.dp.toPx(), center = dotPos)
             drawCircle(
                 color = Color.Black.copy(alpha = 0.4f),
-                radius = 8.dp.toPx(),
+                radius = 5.dp.toPx(),
                 center = dotPos,
                 style = Stroke(width = 1.5.dp.toPx())
             )
@@ -1928,9 +1979,6 @@ private fun ColorWheelSection(
                 onSelect = onSelect,
                 onChange = onChange
             )
-        }
-        SliderRow("Intensity", wheel.saturation, 0f..100f) { v ->
-            onChange(wheel.copy(saturation = v))
         }
         SliderRow("Luminance", wheel.luminance, -100f..100f) { v ->
             onChange(wheel.copy(luminance = v))
