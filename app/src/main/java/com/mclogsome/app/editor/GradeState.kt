@@ -27,6 +27,8 @@ data class GradeUniforms(
     val fade: Float = 0f,
     val grain: Float = 0f,
     val glow: Float = 0f,
+    val bloom: Float = 0f,
+    val streaks: Float = 0f,
     val chroma: Float = 0f,
     val blurFx: Float = 0f,
     val lutIntensity: Float = 1f
@@ -55,6 +57,8 @@ data class GradeState(
     val fade: Float = 0f,
     val grain: Float = 0f,
     val glow: Float = 0f,
+    val bloom: Float = 0f,
+    val streaks: Float = 0f,
     val chroma: Float = 0f,
     val blurFx: Float = 0f,
     val lutIntensity: Float = 100f
@@ -81,6 +85,8 @@ data class GradeState(
         fade = fade,
         grain = grain,
         glow = glow,
+        bloom = bloom,
+        streaks = streaks,
         chroma = chroma,
         blurFx = blurFx,
         lutIntensity = (lutIntensity / 100f).coerceIn(0f, 1f)
@@ -96,6 +102,20 @@ data class CropState(
     val panX: Float = 0f,
     val panY: Float = 0f,
     val fit: Boolean = false
+)
+
+/** One color-grading wheel: hue angle (0-360), saturation/intensity (0-100), luminance (-100..100). */
+data class ColorWheel(
+    val hue: Float = 0f,
+    val saturation: Float = 0f,
+    val luminance: Float = 0f
+)
+
+/** Lightroom-style three-wheel color grading (shadows / midtones / highlights). */
+data class ColorGradeState(
+    val shadows: ColorWheel = ColorWheel(),
+    val midtones: ColorWheel = ColorWheel(),
+    val highlights: ColorWheel = ColorWheel()
 )
 
 /** Per-color-range HSL adjustments (Red, Orange, Yellow, Green, Aqua, Blue, Purple, Magenta). */

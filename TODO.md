@@ -15,6 +15,9 @@
 - [x] Double-tap slider = haptic thock reset (already resets; add the heavy tick)
 - [x] Thinner sliders (custom thin track)
 - [x] Session autosave includes crop + HSL state
+- [x] HSL color wheels: Shadows/Midtones/Highlights stacked vertically, big wheels, per-wheel Intensity + Luminance sliders
+- [x] Bloom + Light streaks effects
+- [x] Temperature slider at the top of the Color tab with visible warmth gradient
 
 ## Recently done
 

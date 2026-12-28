@@ -46,6 +46,7 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
@@ -71,6 +72,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -127,6 +129,8 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
 import androidx.media3.exoplayer.ExoPlayer
+import com.mclogsome.app.editor.ColorGradeState
+import com.mclogsome.app.editor.ColorWheel
 import com.mclogsome.app.editor.CropState
 import com.mclogsome.app.editor.GradeRenderer
 import com.mclogsome.app.editor.HslAdjustments
@@ -223,7 +227,8 @@ private data class EditSession(
     val lutUri: String?,
     val lutName: String?,
     val crop: CropState = CropState(),
-    val hsl: HslAdjustments = HslAdjustments()
+    val hsl: HslAdjustments = HslAdjustments(),
+    val colorGrade: ColorGradeState = ColorGradeState()
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -303,13 +308,27 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
             saturation = floatList("hslSat"),
             luminance = floatList("hslLum")
         )
+        fun wheelFrom(name: String): ColorWheel {
+            val w = o.optJSONObject(name) ?: return ColorWheel()
+            return ColorWheel(
+                hue = w.optDouble("h", 0.0).toFloat(),
+                saturation = w.optDouble("s", 0.0).toFloat(),
+                luminance = w.optDouble("l", 0.0).toFloat()
+            )
+        }
+        val colorGrade = ColorGradeState(
+            shadows = wheelFrom("cgShadows"),
+            midtones = wheelFrom("cgMidtones"),
+            highlights = wheelFrom("cgHighlights")
+        )
         EditSession(
             grade = grade,
             curves = mapOf("Master" to points),
             lutUri = o.optString("lutUri").ifEmpty { null },
             lutName = o.optString("lutName").ifEmpty { null },
             crop = crop,
-            hsl = hsl
+            hsl = hsl,
+            colorGrade = colorGrade
         )
     } catch (e: Exception) {
         null
@@ -323,6 +342,7 @@ private fun saveSession(
     curves: Map<String, List<Offset>>,
     crop: CropState,
     hsl: HslAdjustments,
+    colorGrade: ColorGradeState,
     lutUri: Uri?,
     lutName: String?
 ) {
@@ -364,6 +384,16 @@ private fun saveSession(
     cropObj.put("panY", crop.panY.toDouble())
     cropObj.put("fit", crop.fit)
     o.put("crop", cropObj)
+    fun wheelJson(wheel: ColorWheel): JSONObject {
+        val w = JSONObject()
+        w.put("h", wheel.hue.toDouble())
+        w.put("s", wheel.saturation.toDouble())
+        w.put("l", wheel.luminance.toDouble())
+        return w
+    }
+    o.put("cgShadows", wheelJson(colorGrade.shadows))
+    o.put("cgMidtones", wheelJson(colorGrade.midtones))
+    o.put("cgHighlights", wheelJson(colorGrade.highlights))
     o.put("hslHue", JSONArray(hsl.hue.map { it.toDouble() }))
     o.put("hslSat", JSONArray(hsl.saturation.map { it.toDouble() }))
     o.put("hslLum", JSONArray(hsl.luminance.map { it.toDouble() }))
@@ -1555,10 +1585,10 @@ private fun LightPanel(gradeState: MutableState<GradeState>) {
 @Composable
 private fun ColorPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
+    TempSliderRow(value = grade.temperature) { gradeState.value = grade.copy(temperature = it) }
     SliderRow("Saturation", grade.saturation, -100f..100f) { gradeState.value = grade.copy(saturation = it) }
     SliderRow("Vibrance", grade.vibrance, -100f..100f) { gradeState.value = grade.copy(vibrance = it) }
     SliderRow("Hue shift", grade.hueShift, -100f..100f) { gradeState.value = grade.copy(hueShift = it) }
-    TempSliderRow(value = grade.temperature) { gradeState.value = grade.copy(temperature = it) }
 }
 
 @Composable
@@ -1577,6 +1607,8 @@ private fun EffectsPanel(gradeState: MutableState<GradeState>) {
     SliderRow("Fade", grade.fade, 0f..100f) { gradeState.value = grade.copy(fade = it) }
     SliderRow("Grain", grade.grain, 0f..100f) { gradeState.value = grade.copy(grain = it) }
     SliderRow("Glow", grade.glow, 0f..100f) { gradeState.value = grade.copy(glow = it) }
+    SliderRow("Bloom", grade.bloom, 0f..100f) { gradeState.value = grade.copy(bloom = it) }
+    SliderRow("Light streaks", grade.streaks, 0f..100f) { gradeState.value = grade.copy(streaks = it) }
     SliderRow("Chromatic aberration", grade.chroma, 0f..100f) { gradeState.value = grade.copy(chroma = it) }
     SliderRow("Blur", grade.blurFx, 0f..100f) { gradeState.value = grade.copy(blurFx = it) }
 }
@@ -1763,11 +1795,159 @@ private fun CropPanel(cropState: MutableState<CropState>) {
 }
 
 @Composable
-private fun HslPanel(hslState: MutableState<HslAdjustments>) {
+private fun ColorWheel(
+    wheel: ColorWheel,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onChange: (ColorWheel) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val currentWheel by rememberUpdatedState(wheel)
+    val currentOnChange by rememberUpdatedState(onChange)
+    val currentOnSelect by rememberUpdatedState(onSelect)
+    Box(
+        modifier = modifier
+            .size(150.dp)
+            .clip(CircleShape)
+            .then(
+                if (selected) {
+                    Modifier.border(2.5.dp, MaterialTheme.colorScheme.primary, CircleShape)
+                } else {
+                    Modifier.border(1.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                }
+            )
+            .pointerInput(Unit) {
+                fun applyPos(pos: Offset) {
+                    val dx = (pos.x - size.width / 2).toDouble()
+                    val dy = (pos.y - size.height / 2).toDouble()
+                    var hue = Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat()
+                    hue = (hue + 360f) % 360f
+                    hue = (hue + 90f) % 360f
+                    val dist = kotlin.math.sqrt(dx * dx + dy * dy).toFloat()
+                    val sat = (dist / (minOf(size.width, size.height) / 2f)).coerceIn(0f, 1f) * 100f
+                    currentOnChange(currentWheel.copy(hue = hue, saturation = sat))
+                }
+                awaitPointerEventScope {
+                    while (true) {
+                        val down = awaitPointerEvent(PointerEventPass.Initial)
+                            .changes.firstOrNull { it.changedToDown() } ?: continue
+                        currentOnSelect()
+                        applyPos(down.position)
+                        down.consume()
+                        while (true) {
+                            val e = awaitPointerEvent(PointerEventPass.Initial)
+                            val c = e.changes.firstOrNull { it.id == down.id } ?: break
+                            applyPos(c.position)
+                            c.consume()
+                            if (!c.pressed) break
+                        }
+                    }
+                }
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val radius = size.minDimension / 2
+            for (deg in 0 until 360 step 3) {
+                drawArc(
+                    color = Color.hsv(deg.toFloat(), 1f, 0.92f),
+                    startAngle = deg - 90f,
+                    sweepAngle = 3.5f,
+                    useCenter = true,
+                    size = androidx.compose.ui.geometry.Size(size.width, size.height)
+                )
+            }
+            // Desaturate towards the centre (grey hub), like Lightroom wheels.
+            drawCircle(
+                brush = Brush.radialGradient(
+                    colors = listOf(Color(0xFF808080), Color.Transparent),
+                    center = center,
+                    radius = radius
+                ),
+                radius = radius,
+                center = center
+            )
+            val angRad = Math.toRadians((wheel.hue - 90).toDouble())
+            val dotDist = (wheel.saturation / 100f) * radius
+            val dotPos = Offset(
+                center.x + (kotlin.math.cos(angRad) * dotDist).toFloat(),
+                center.y + (kotlin.math.sin(angRad) * dotDist).toFloat()
+            )
+            drawCircle(color = Color.White, radius = 8.dp.toPx(), center = dotPos)
+            drawCircle(
+                color = Color.Black.copy(alpha = 0.4f),
+                radius = 8.dp.toPx(),
+                center = dotPos,
+                style = Stroke(width = 1.5.dp.toPx())
+            )
+        }
+    }
+}
+
+@Composable
+private fun ColorWheelSection(
+    title: String,
+    wheel: ColorWheel,
+    selected: Boolean,
+    onSelect: () -> Unit,
+    onChange: (ColorWheel) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = if (selected) {
+                    MaterialTheme.colorScheme.primary
+                } else {
+                    MaterialTheme.colorScheme.onSurface
+                },
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = "H ${wheel.hue.toInt()}° · I ${wheel.saturation.toInt()}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        Box(
+            modifier = Modifier.padding(top = 10.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            ColorWheel(
+                wheel = wheel,
+                selected = selected,
+                onSelect = onSelect,
+                onChange = onChange
+            )
+        }
+        SliderRow("Intensity", wheel.saturation, 0f..100f) { v ->
+            onChange(wheel.copy(saturation = v))
+        }
+        SliderRow("Luminance", wheel.luminance, -100f..100f) { v ->
+            onChange(wheel.copy(luminance = v))
+        }
+    }
+}
+
+@Composable
+private fun HslPanel(
+    hslState: MutableState<HslAdjustments>,
+    gradeState: MutableState<ColorGradeState>
+) {
     val hsl = hslState.value
+    val colorGrade = gradeState.value
     var selected by remember { mutableStateOf(0) }
+    var selectedWheel by remember { mutableStateOf(1) }
     val names = listOf("Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta")
-    val centersDeg = listOf(0f, 30f, 60f, 120f, 180f, 240f, 270f, 330f)
     val baseColors = listOf(
         Color(0xFFE53935),
         Color(0xFFFB8C00),
@@ -1779,97 +1959,58 @@ private fun HslPanel(hslState: MutableState<HslAdjustments>) {
         Color(0xFFD81B60)
     )
 
-    Column(modifier = Modifier.fillMaxSize()) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(top = 12.dp),
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(168.dp)
-                    .pointerInput(Unit) {
-                        fun hueAt(pos: Offset): Float {
-                            val dx = (pos.x - size.width / 2).toDouble()
-                            val dy = (pos.y - size.height / 2).toDouble()
-                            var deg = Math.toDegrees(kotlin.math.atan2(dy, dx)).toFloat()
-                            deg = (deg + 360f) % 360f
-                            return (deg + 90f) % 360f
-                        }
-                        fun nearestChannel(hue: Float): Int =
-                            centersDeg.indices.minByOrNull { i ->
-                                val d = abs(hue - centersDeg[i])
-                                minOf(d, 360f - d)
-                            } ?: 0
-                        awaitPointerEventScope {
-                            while (true) {
-                                val down = awaitPointerEvent(PointerEventPass.Main)
-                                    .changes.firstOrNull { it.changedToDown() } ?: continue
-                                val channel = nearestChannel(hueAt(down.position))
-                                selected = channel
-                                fun applyHue(pos: Offset) {
-                                    var diff = hueAt(pos) - centersDeg[channel]
-                                    if (diff > 180f) diff -= 360f
-                                    if (diff < -180f) diff += 360f
-                                    val v = (diff / 1.8f).coerceIn(-100f, 100f)
-                                    val cur = hslState.value
-                                    hslState.value = cur.copy(
-                                        hue = cur.hue.mapIndexed { idx, old ->
-                                            if (idx == channel) v else old
-                                        }
-                                    )
-                                }
-                                applyHue(down.position)
-                                down.consume()
-                                while (true) {
-                                    val e = awaitPointerEvent(PointerEventPass.Main)
-                                    val c = e.changes.firstOrNull { it.id == down.id } ?: break
-                                    applyHue(c.position)
-                                    c.consume()
-                                    if (!c.pressed) break
-                                }
-                            }
-                        }
-                    }
-            ) {
-                Canvas(modifier = Modifier.fillMaxSize()) {
-                    val strokePx = 30.dp.toPx()
-                    val insetPx = strokePx / 2
-                    val arcSize = androidx.compose.ui.geometry.Size(
-                        size.width - strokePx,
-                        size.height - strokePx
-                    )
-                    for (deg in 0 until 360 step 3) {
-                        drawArc(
-                            color = Color.hsv(deg.toFloat(), 0.85f, 0.9f),
-                            startAngle = deg - 90f,
-                            sweepAngle = 3.5f,
-                            useCenter = false,
-                            topLeft = Offset(insetPx, insetPx),
-                            size = arcSize,
-                            style = Stroke(width = strokePx)
-                        )
-                    }
-                    val centerColor = Color.hsv(
-                        (centersDeg[selected] + hsl.hue[selected] * 1.8f + 360f) % 360f,
-                        (0.85f * (1f + hsl.saturation[selected] / 100f)).coerceIn(0f, 1f),
-                        (0.8f * (1f + hsl.luminance[selected] / 100f)).coerceIn(0f, 1f)
-                    )
-                    drawCircle(color = centerColor, radius = 40.dp.toPx(), center = center)
-                    drawCircle(
-                        color = Color.White.copy(alpha = 0.75f),
-                        radius = 40.dp.toPx(),
-                        center = center,
-                        style = Stroke(width = 2.dp.toPx())
-                    )
-                }
-            }
-        }
+    val hslScroll = rememberScrollState()
+    LaunchedEffect(Unit) { hslScroll.scrollTo(0) }
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(hslScroll)
+            .padding(bottom = 8.dp)
+    ) {
+        Text(
+            text = "Color wheels",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 12.dp)
+        )
+        Text(
+            text = "Drag inside a wheel: angle picks the tint, distance from centre is intensity. Fine-tune each wheel with its sliders.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 4.dp)
+        )
+        ColorWheelSection(
+            title = "Shadows",
+            wheel = colorGrade.shadows,
+            selected = selectedWheel == 0,
+            onSelect = { selectedWheel = 0 },
+            onChange = { gradeState.value = gradeState.value.copy(shadows = it) }
+        )
+        ColorWheelSection(
+            title = "Midtones",
+            wheel = colorGrade.midtones,
+            selected = selectedWheel == 1,
+            onSelect = { selectedWheel = 1 },
+            onChange = { gradeState.value = gradeState.value.copy(midtones = it) }
+        )
+        ColorWheelSection(
+            title = "Highlights",
+            wheel = colorGrade.highlights,
+            selected = selectedWheel == 2,
+            onSelect = { selectedWheel = 2 },
+            onChange = { gradeState.value = gradeState.value.copy(highlights = it) }
+        )
+        HorizontalDivider(modifier = Modifier.padding(top = 20.dp))
+        Text(
+            text = "Colors",
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 16.dp)
+        )
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(top = 14.dp),
+                .padding(top = 10.dp),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             baseColors.forEachIndexed { index, color ->
@@ -1897,36 +2038,30 @@ private fun HslPanel(hslState: MutableState<HslAdjustments>) {
                 .align(Alignment.CenterHorizontally)
                 .padding(top = 8.dp)
         )
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-        ) {
-            SliderRow("Hue", hsl.hue[selected], -100f..100f) { v ->
-                val cur = hslState.value
-                hslState.value = cur.copy(
-                    hue = cur.hue.mapIndexed { idx, old -> if (idx == selected) v else old }
-                )
-            }
-            SliderRow("Saturation", hsl.saturation[selected], -100f..100f) { v ->
-                val cur = hslState.value
-                hslState.value = cur.copy(
-                    saturation = cur.saturation.mapIndexed { idx, old -> if (idx == selected) v else old }
-                )
-            }
-            SliderRow("Luminance", hsl.luminance[selected], -100f..100f) { v ->
-                val cur = hslState.value
-                hslState.value = cur.copy(
-                    luminance = cur.luminance.mapIndexed { idx, old -> if (idx == selected) v else old }
-                )
-            }
-            Text(
-                text = "Drag around the wheel to shift this colour's hue. Double-tap a slider to reset it.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                modifier = Modifier.padding(top = 8.dp)
+        SliderRow("Hue", hsl.hue[selected], -100f..100f) { v ->
+            val cur = hslState.value
+            hslState.value = cur.copy(
+                hue = cur.hue.mapIndexed { idx, old -> if (idx == selected) v else old }
             )
         }
+        SliderRow("Saturation", hsl.saturation[selected], -100f..100f) { v ->
+            val cur = hslState.value
+            hslState.value = cur.copy(
+                saturation = cur.saturation.mapIndexed { idx, old -> if (idx == selected) v else old }
+            )
+        }
+        SliderRow("Luminance", hsl.luminance[selected], -100f..100f) { v ->
+            val cur = hslState.value
+            hslState.value = cur.copy(
+                luminance = cur.luminance.mapIndexed { idx, old -> if (idx == selected) v else old }
+            )
+        }
+        Text(
+            text = "Tap a colour disc, then tune it with the sliders. Double-tap a slider to reset it.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp)
+        )
     }
 }
 
@@ -1981,6 +2116,9 @@ private fun EditorScreen(
     }
     val hslState = remember(target.uri) {
         mutableStateOf(initialSession?.hsl ?: HslAdjustments())
+    }
+    val colorGradeState = remember(target.uri) {
+        mutableStateOf(initialSession?.colorGrade ?: ColorGradeState())
     }
     var lutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
@@ -2062,17 +2200,19 @@ private fun EditorScreen(
     val initialCurvesSnapshot = curvesState.value
     val initialCropSnapshot = cropState.value
     val initialHslSnapshot = hslState.value
+    val initialColorGradeSnapshot = colorGradeState.value
     val initialLutUriString = initialSession?.lutUri
     fun maybeSaveSession(g: GradeState, c: Map<String, List<Offset>>) {
         if (g != initialGradeSnapshot ||
             c != initialCurvesSnapshot ||
             cropState.value != initialCropSnapshot ||
             hslState.value != initialHslSnapshot ||
+            colorGradeState.value != initialColorGradeSnapshot ||
             lutUri?.toString() != initialLutUriString
         ) {
             saveSession(
                 context, target.uri.toString(), g, c,
-                cropState.value, hslState.value, lutUri, lutName
+                cropState.value, hslState.value, colorGradeState.value, lutUri, lutName
             )
         }
     }
@@ -2123,7 +2263,7 @@ private fun EditorScreen(
                 lutError = null
                 saveSession(
                     context, target.uri.toString(), gradeState.value, curvesState.value,
-                    cropState.value, hslState.value, uri, lutName
+                    cropState.value, hslState.value, colorGradeState.value, uri, lutName
                 )
             }
         }
@@ -2171,6 +2311,25 @@ private fun EditorScreen(
         renderer.hslHue = hsl.hue.toFloatArray()
         renderer.hslSat = hsl.saturation.toFloatArray()
         renderer.hslLum = hsl.luminance.toFloatArray()
+        glViewHolder[0]?.requestRender()
+    }
+    LaunchedEffect(colorGradeState.value) {
+        val cg = colorGradeState.value
+        fun tintOf(wheel: com.mclogsome.app.editor.ColorWheel): FloatArray {
+            val c = Color.hsv(
+                wheel.hue,
+                (wheel.saturation / 100f).coerceIn(0f, 1f),
+                1f
+            )
+            val strength = wheel.saturation / 100f
+            return floatArrayOf(c.red * strength, c.green * strength, c.blue * strength)
+        }
+        renderer.tintShadow = tintOf(cg.shadows)
+        renderer.tintMid = tintOf(cg.midtones)
+        renderer.tintHigh = tintOf(cg.highlights)
+        renderer.gradeLumShadow = cg.shadows.luminance
+        renderer.gradeLumMid = cg.midtones.luminance
+        renderer.gradeLumHigh = cg.highlights.luminance
         glViewHolder[0]?.requestRender()
     }
 
@@ -2419,7 +2578,7 @@ private fun EditorScreen(
                         // dragging points can never be stolen by scrolling.
                         CurvesPanel(curvesState) { curveDragging = it }
                     } else if (selectedTab == "HSL") {
-                        HslPanel(hslState)
+                        HslPanel(hslState, colorGradeState)
                     } else if (selectedTab == "LUTs") {
                         LutPanel(
                             gradeState = gradeState,

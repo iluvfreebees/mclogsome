@@ -60,6 +60,25 @@ class GradeRenderer(
     @Volatile
     var cropFit: Float = 0f
 
+    /** Color-grading wheel tints (RGB, premultiplied by saturation 0..1). */
+    @Volatile
+    var tintShadow = FloatArray(3)
+
+    @Volatile
+    var tintMid = FloatArray(3)
+
+    @Volatile
+    var tintHigh = FloatArray(3)
+
+    @Volatile
+    var gradeLumShadow: Float = 0f
+
+    @Volatile
+    var gradeLumMid: Float = 0f
+
+    @Volatile
+    var gradeLumHigh: Float = 0f
+
     /** Display-space source aspect (width/height after rotation swap). */
     @Volatile
     var imageAspect: Float = 1.333f
@@ -277,6 +296,14 @@ class GradeRenderer(
         uniform1f("uDehaze", u.dehaze)
         uniform1f("uGrain", u.grain)
         uniform1f("uGlow", u.glow)
+        uniform1f("uBloom", u.bloom)
+        uniform1f("uStreaks", u.streaks)
+        uniform3f("uTintShadow", tintShadow)
+        uniform3f("uTintMid", tintMid)
+        uniform3f("uTintHigh", tintHigh)
+        uniform1f("uGradeLumShadow", gradeLumShadow)
+        uniform1f("uGradeLumMid", gradeLumMid)
+        uniform1f("uGradeLumHigh", gradeLumHigh)
         uniform1f("uChroma", u.chroma)
         uniform1f("uBlurFx", u.blurFx)
         uniform1f("uTime", (System.nanoTime() / 1_000_000_000f))
@@ -396,6 +423,11 @@ class GradeRenderer(
         hasLut = true
     }
 
+    private fun uniform3f(name: String, values: FloatArray) {
+        val loc = GLES20.glGetUniformLocation(program, name)
+        if (loc >= 0 && values.size >= 3) GLES20.glUniform3f(loc, values[0], values[1], values[2])
+    }
+
     private fun uniformArray1f(name: String, values: FloatArray) {
         val loc = GLES20.glGetUniformLocation(program, "$name[0]")
         if (loc >= 0) GLES20.glUniform1fv(loc, values.size, values, 0)
@@ -474,6 +506,14 @@ class GradeRenderer(
             uniform float uDehaze;
             uniform float uGrain;
             uniform float uGlow;
+            uniform float uBloom;
+            uniform float uStreaks;
+            uniform vec3 uTintShadow;
+            uniform vec3 uTintMid;
+            uniform vec3 uTintHigh;
+            uniform float uGradeLumShadow;
+            uniform float uGradeLumMid;
+            uniform float uGradeLumHigh;
             uniform float uChroma;
             uniform float uBlurFx;
             uniform float uTime;
@@ -686,6 +726,15 @@ class GradeRenderer(
 
                 color = applyHsl(color);
 
+                // Color grading wheels: tint by tonal weight + luminance lift/drop.
+                float lumG = luma(color);
+                float wShadow = pow(1.0 - lumG, 2.0);
+                float wHigh = pow(lumG, 2.0);
+                float wMid = clamp(1.0 - wShadow - wHigh, 0.0, 1.0);
+                color += uTintShadow * wShadow + uTintMid * wMid + uTintHigh * wHigh;
+                float gradeLum = (uGradeLumShadow * wShadow + uGradeLumMid * wMid + uGradeLumHigh * wHigh) / 100.0;
+                color *= 1.0 + gradeLum * 0.5;
+
                 // Detail: texture (fine local contrast), clarity (coarse
                 // local contrast), sharpness (unsharp mask), dehaze.
                 if (abs(uTextureAmt) > 0.5 || abs(uSharpness) > 0.5) {
@@ -743,6 +792,40 @@ class GradeRenderer(
                     float vig = clamp(uVignette / 100.0, -1.0, 1.0);
                     float factor = 1.0 - vig * smoothstep(0.45, 0.95, d * 1.4) * 0.85;
                     color *= factor;
+                }
+
+                // Bloom: wide soft highlight bleed.
+                if (uBloom > 0.5) {
+                    vec3 wide = vec3(0.0);
+                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, 0.0));
+                    wide += sampleVideo(baseUv - vec2(uTexel.x * 6.0, 0.0));
+                    wide += sampleVideo(baseUv + vec2(0.0, uTexel.y * 6.0));
+                    wide += sampleVideo(baseUv - vec2(0.0, uTexel.y * 6.0));
+                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, uTexel.y * 6.0));
+                    wide += sampleVideo(baseUv + vec2(-uTexel.x * 6.0, uTexel.y * 6.0));
+                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, -uTexel.y * 6.0));
+                    wide += sampleVideo(baseUv + vec2(-uTexel.x * 6.0, -uTexel.y * 6.0));
+                    wide /= 8.0;
+                    float hlBloom = smoothstep(0.55, 1.0, luma(color));
+                    color += wide * hlBloom * uBloom * 0.02;
+                }
+
+                // Light streaks: anamorphic horizontal smear of highlights.
+                if (uStreaks > 0.5) {
+                    vec3 streak = vec3(0.0);
+                    streak += sampleVideo(baseUv + vec2(uTexel.x * 6.0, 0.0));
+                    streak += sampleVideo(baseUv - vec2(uTexel.x * 6.0, 0.0));
+                    streak += sampleVideo(baseUv + vec2(uTexel.x * 18.0, 0.0));
+                    streak += sampleVideo(baseUv - vec2(uTexel.x * 18.0, 0.0));
+                    streak += sampleVideo(baseUv + vec2(uTexel.x * 48.0, 0.0));
+                    streak += sampleVideo(baseUv - vec2(uTexel.x * 48.0, 0.0));
+                    streak += sampleVideo(baseUv + vec2(uTexel.x * 120.0, 0.0));
+                    streak += sampleVideo(baseUv - vec2(uTexel.x * 120.0, 0.0));
+                    streak += sampleVideo(baseUv + vec2(uTexel.x * 260.0, 0.0));
+                    streak += sampleVideo(baseUv - vec2(uTexel.x * 260.0, 0.0));
+                    streak /= 10.0;
+                    float hlStreak = smoothstep(0.55, 1.0, luma(color));
+                    color += streak * hlStreak * uStreaks * 0.015 * vec3(1.0, 0.96, 0.88);
                 }
 
                 // Letterbox bars (Fit mode) stay pure black after grading.
