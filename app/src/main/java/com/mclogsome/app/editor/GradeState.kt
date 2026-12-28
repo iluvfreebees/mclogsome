@@ -90,10 +90,12 @@ data class GradeState(
 class LutData(val size: Int, val rgb: FloatArray)
 
 fun defaultCurvePoints(): List<Offset> = listOf(
+    // Gentle S-curve: lifts midtone contrast the way Lightroom's default
+    // tone curve does, while keeping endpoints anchored.
     Offset(0f, 0f),
-    Offset(0.25f, 0.25f),
+    Offset(0.25f, 0.16f),
     Offset(0.5f, 0.5f),
-    Offset(0.75f, 0.75f),
+    Offset(0.75f, 0.84f),
     Offset(1f, 1f)
 )
 
@@ -147,7 +149,14 @@ fun parseCubeLut(stream: InputStream): LutData? = parseCubeLutDetailed(stream).f
 fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
     var size = 0
     var latSize = 0
-    val values = ArrayList<Float>()
+    // Primitive growable buffer (a 65^3 LUT is ~800k floats; boxing them
+    // into an ArrayList is needlessly slow and memory-hungry).
+    var buffer = FloatArray(1 shl 20)
+    var count = 0
+    fun addValue(v: Float) {
+        if (count == buffer.size) buffer = buffer.copyOf(buffer.size * 2)
+        buffer[count++] = v
+    }
     stream.bufferedReader().useLines { lines ->
         for (rawLine in lines) {
             val line = rawLine.replace(',', ' ').substringBefore("#").trim()
@@ -167,9 +176,9 @@ fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
                         val g = parts[1].toFloatOrNull()
                         val b = parts[2].toFloatOrNull()
                         if (r != null && g != null && b != null) {
-                            values += r
-                            values += g
-                            values += b
+                            addValue(r)
+                            addValue(g)
+                            addValue(b)
                         }
                     }
                 }
@@ -178,7 +187,7 @@ fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
         }
     }
 
-    var triplets = values.size / 3
+    var triplets = count / 3
     var dropTriplets = 0
     if (latSize > 0 && size > 0) {
         val cubeEntries = size * size * size
@@ -188,6 +197,43 @@ fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
             triplets -= latSize
         }
     }
+
+    if (size <= 0 && latSize > 0) {
+        // 1D-only LUT (e.g. Samsung Log to Linear 1DLUT): entries are
+        // per-channel curve points, usually stored as grayscale triplets.
+        // Bake them into a 32^3 3D texture by sampling each channel's 1D
+        // curve independently — applying the raw table as a 3D LUT would
+        // force every pixel through grayscale data (black & white output).
+        if (triplets < latSize) {
+            return null to "1D LUT has $triplets entries but declares $latSize — the file may be truncated."
+        }
+        val outSize = 32
+        fun sample1d(component: Int, coord: Float): Float {
+            val pos = coord.coerceIn(0f, 1f) * (latSize - 1)
+            val lo = pos.toInt()
+            val hi = minOf(lo + 1, latSize - 1)
+            val frac = pos - lo
+            val a = buffer[lo * 3 + component]
+            val b = buffer[hi * 3 + component]
+            return a + (b - a) * frac
+        }
+        val data = FloatArray(outSize * outSize * outSize * 3)
+        var o = 0
+        for (bi in 0 until outSize) {
+            val bCoord = bi / (outSize - 1f)
+            for (gi in 0 until outSize) {
+                val gCoord = gi / (outSize - 1f)
+                for (ri in 0 until outSize) {
+                    val rCoord = ri / (outSize - 1f)
+                    data[o++] = sample1d(0, rCoord)
+                    data[o++] = sample1d(1, gCoord)
+                    data[o++] = sample1d(2, bCoord)
+                }
+            }
+        }
+        return LutData(outSize, data) to null
+    }
+
     if (size <= 0) {
         val inferred = Math.cbrt(triplets.toDouble()).roundToInt()
         if (inferred < 2 || inferred * inferred * inferred != triplets) {
@@ -197,9 +243,9 @@ fun parseCubeLutDetailed(stream: InputStream): Pair<LutData?, String?> {
     }
     val expectedEntries = size * size * size
     if (triplets < expectedEntries) {
-        return null to "File has $triplets LUT entries but a ${size}^3 LUT needs $expectedEntries — it may be truncated or a 1D-only LUT."
+        return null to "File has $triplets LUT entries but a ${size}^3 LUT needs $expectedEntries — it may be truncated."
     }
     val offset = dropTriplets * 3
-    val data = FloatArray(expectedEntries * 3) { values[offset + it] }
+    val data = FloatArray(expectedEntries * 3) { buffer[offset + it] }
     return LutData(size, data) to null
 }
