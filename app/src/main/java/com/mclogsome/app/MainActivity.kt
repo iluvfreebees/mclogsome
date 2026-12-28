@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.ContentUris
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -11,6 +12,7 @@ import android.net.Uri
 import android.opengl.GLSurfaceView
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Size
@@ -20,8 +22,16 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -47,20 +57,25 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
@@ -86,11 +101,14 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -113,6 +131,11 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URLEncoder
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private val InkBackground = Color(0xFF0B0D10)
 private val InkSurface = Color(0xFF14181D)
@@ -132,13 +155,277 @@ private val McLogsomeColors = darkColorScheme(
     outline = Color(0xFF46505C)
 )
 
+private val accentColorState = mutableStateOf(Accent)
+private val backgroundColorState = mutableStateOf(InkBackground)
+
 @Composable
-private fun McLogsomeTheme(content: @Composable () -> Unit) {
+private fun McLogsomeTheme(
+    accent: Color = Accent,
+    background: Color = InkBackground,
+    content: @Composable () -> Unit
+) {
+    val isAmoled = background == Color.Black
+    val colors = darkColorScheme(
+        primary = accent,
+        onPrimary = Color(0xFF00313A),
+        background = background,
+        onBackground = Color(0xFFE8ECF1),
+        surface = if (isAmoled) Color(0xFF0A0A0A) else InkSurface,
+        onSurface = Color(0xFFE8ECF1),
+        surfaceVariant = if (isAmoled) Color(0xFF141414) else InkSurfaceVariant,
+        onSurfaceVariant = Color(0xFFB7BFC9),
+        secondary = accent,
+        outline = Color(0xFF46505C)
+    )
     MaterialTheme(
-        colorScheme = McLogsomeColors,
+        colorScheme = colors,
         typography = Typography(),
         content = content
     )
+}
+
+private fun appPrefs(context: Context): SharedPreferences =
+    context.getSharedPreferences("mclogsome_prefs", Context.MODE_PRIVATE)
+
+private fun sessionPrefs(context: Context): SharedPreferences =
+    context.getSharedPreferences("edit_sessions", Context.MODE_PRIVATE)
+
+private fun loadLutFolders(context: Context): List<Uri> =
+    appPrefs(context).getStringSet("lut_folders", emptySet()).orEmpty()
+        .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+
+private fun saveLutFolders(context: Context, folders: List<Uri>) {
+    appPrefs(context).edit()
+        .putStringSet("lut_folders", folders.map { it.toString() }.toSet())
+        .apply()
+}
+
+private fun loadFavorites(context: Context): Set<String> =
+    appPrefs(context).getStringSet("lut_favorites", emptySet()).orEmpty()
+
+private fun saveFavorites(context: Context, favorites: Set<String>) {
+    appPrefs(context).edit().putStringSet("lut_favorites", favorites).apply()
+}
+
+private data class EditSession(
+    val grade: GradeState,
+    val curves: Map<String, List<Offset>>,
+    val lutUri: String?,
+    val lutName: String?
+)
+
+private fun sessionKey(videoUri: String): String =
+    URLEncoder.encode(videoUri, "UTF-8")
+
+private fun hasSession(context: Context, videoUri: String): Boolean =
+    sessionPrefs(context).contains(sessionKey(videoUri))
+
+private fun clearSession(context: Context, videoUri: String) {
+    sessionPrefs(context).edit().remove(sessionKey(videoUri)).apply()
+}
+
+private fun loadSession(context: Context, videoUri: String): EditSession? {
+    val raw = sessionPrefs(context).getString(sessionKey(videoUri), null) ?: return null
+    return try {
+        val o = JSONObject(raw)
+        fun f(name: String, default: Float = 0f): Float {
+            val v = o.optDouble(name, default.toDouble())
+            return v.toFloat()
+        }
+        val grade = GradeState(
+            exposure = f("exposure"),
+            contrast = f("contrast"),
+            highlights = f("highlights"),
+            shadows = f("shadows"),
+            whites = f("whites"),
+            blacks = f("blacks"),
+            temperature = f("temperature"),
+            tint = f("tint"),
+            saturation = f("saturation"),
+            vibrance = f("vibrance"),
+            hueShift = f("hueShift"),
+            denoise = f("denoise"),
+            colorDenoise = f("colorDenoise"),
+            sharpness = f("sharpness"),
+            clarity = f("clarity"),
+            texture = f("texture"),
+            dehaze = f("dehaze"),
+            vignette = f("vignette"),
+            fade = f("fade"),
+            grain = f("grain"),
+            glow = f("glow"),
+            chroma = f("chroma"),
+            blurFx = f("blurFx"),
+            lutIntensity = f("lutIntensity", 100f)
+        )
+        val curveArray = o.optJSONArray("curve")
+        val points = if (curveArray != null && curveArray.length() >= 4) {
+            List(curveArray.length() / 2) { i ->
+                Offset(
+                    curveArray.optDouble(i * 2).toFloat(),
+                    curveArray.optDouble(i * 2 + 1).toFloat()
+                )
+            }
+        } else {
+            defaultCurvePoints()
+        }
+        EditSession(
+            grade = grade,
+            curves = mapOf("Master" to points),
+            lutUri = o.optString("lutUri").ifEmpty { null },
+            lutName = o.optString("lutName").ifEmpty { null }
+        )
+    } catch (e: Exception) {
+        null
+    }
+}
+
+private fun saveSession(
+    context: Context,
+    videoUri: String,
+    grade: GradeState,
+    curves: Map<String, List<Offset>>,
+    lutUri: Uri?,
+    lutName: String?
+) {
+    val o = JSONObject()
+    o.put("exposure", grade.exposure.toDouble())
+    o.put("contrast", grade.contrast.toDouble())
+    o.put("highlights", grade.highlights.toDouble())
+    o.put("shadows", grade.shadows.toDouble())
+    o.put("whites", grade.whites.toDouble())
+    o.put("blacks", grade.blacks.toDouble())
+    o.put("temperature", grade.temperature.toDouble())
+    o.put("tint", grade.tint.toDouble())
+    o.put("saturation", grade.saturation.toDouble())
+    o.put("vibrance", grade.vibrance.toDouble())
+    o.put("hueShift", grade.hueShift.toDouble())
+    o.put("denoise", grade.denoise.toDouble())
+    o.put("colorDenoise", grade.colorDenoise.toDouble())
+    o.put("sharpness", grade.sharpness.toDouble())
+    o.put("clarity", grade.clarity.toDouble())
+    o.put("texture", grade.texture.toDouble())
+    o.put("dehaze", grade.dehaze.toDouble())
+    o.put("vignette", grade.vignette.toDouble())
+    o.put("fade", grade.fade.toDouble())
+    o.put("grain", grade.grain.toDouble())
+    o.put("glow", grade.glow.toDouble())
+    o.put("chroma", grade.chroma.toDouble())
+    o.put("blurFx", grade.blurFx.toDouble())
+    o.put("lutIntensity", grade.lutIntensity.toDouble())
+    val curveArray = JSONArray()
+    (curves["Master"] ?: defaultCurvePoints()).forEach { p ->
+        curveArray.put(p.x.toDouble())
+        curveArray.put(p.y.toDouble())
+    }
+    o.put("curve", curveArray)
+    o.put("lutUri", lutUri?.toString() ?: "")
+    o.put("lutName", lutName ?: "")
+    sessionPrefs(context).edit()
+        .putString(sessionKey(videoUri), o.toString())
+        .apply()
+}
+
+private data class LutFile(val name: String, val uri: Uri)
+
+private fun scanLutFiles(context: Context, treeUri: Uri): List<LutFile> {
+    val files = mutableListOf<LutFile>()
+    try {
+        val treeId = DocumentsContract.getTreeDocumentId(treeUri)
+        val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, treeId)
+        val projection = arrayOf(
+            DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+            DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        )
+        context.contentResolver.query(childrenUri, projection, null, null, null)?.use { cursor ->
+            val idColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+            val nameColumn = cursor.getColumnIndexOrThrow(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+            while (cursor.moveToNext()) {
+                val name = cursor.getString(nameColumn) ?: continue
+                if (!name.endsWith(".cube", ignoreCase = true)) continue
+                val docId = cursor.getString(idColumn) ?: continue
+                val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                files += LutFile(name, uri)
+            }
+        }
+    } catch (e: Exception) {
+        // Folder may have been revoked; settings lets the user remove it.
+    }
+    return files.sortedBy { it.name.lowercase() }
+}
+
+private fun treeDisplayName(treeUri: Uri): String {
+    val id = runCatching { DocumentsContract.getTreeDocumentId(treeUri) }.getOrNull()
+    return id?.substringAfterLast('/') ?: treeUri.lastPathSegment ?: "LUT folder"
+}
+
+private val lutCache = mutableMapOf<String, LutData>()
+
+/** Thumbnail LUT parses run at most 2-at-a-time; a folder can hold dozens
+ *  of 65^3 LUTs and parsing all of them concurrently OOMs the app. */
+private val lutThumbDispatcher = Dispatchers.IO.limitedParallelism(2)
+
+private fun loadLutCached(context: Context, uri: Uri): LutData? {
+    val key = uri.toString()
+    synchronized(lutCache) {
+        lutCache[key]?.let { return it }
+    }
+    val parsed = try {
+        context.contentResolver.openInputStream(uri)?.use { parseCubeLutDetailed(it).first }
+    } catch (e: Exception) {
+        null
+    }
+    if (parsed != null) {
+        synchronized(lutCache) {
+            if (lutCache.size >= 8) lutCache.clear()
+            lutCache[key] = parsed
+        }
+    }
+    return parsed
+}
+
+private fun loadFrameBitmap(context: Context, uri: Uri): Bitmap? {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        val frame = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+        if (frame != null) {
+            val targetWidth = 360
+            val targetHeight = (targetWidth * frame.height / frame.width.coerceAtLeast(1))
+                .coerceIn(1, 480)
+            Bitmap.createScaledBitmap(frame, targetWidth, targetHeight, true)
+        } else {
+            null
+        }
+    } catch (e: Exception) {
+        null
+    } finally {
+        retriever.release()
+    }
+}
+
+private fun applyLutToBitmap(src: Bitmap, lut: LutData): Bitmap {
+    val w = src.width
+    val h = src.height
+    val pixels = IntArray(w * h)
+    src.getPixels(pixels, 0, w, 0, 0, w, h)
+    val size = lut.size
+    val maxIndex = size - 1
+    for (i in pixels.indices) {
+        val pixel = pixels[i]
+        val r = ((pixel shr 16) and 0xFF) / 255f
+        val g = ((pixel shr 8) and 0xFF) / 255f
+        val b = (pixel and 0xFF) / 255f
+        val ri = (r * maxIndex).roundToInt().coerceIn(0, maxIndex)
+        val gi = (g * maxIndex).roundToInt().coerceIn(0, maxIndex)
+        val bi = (b * maxIndex).roundToInt().coerceIn(0, maxIndex)
+        val o = ((bi * size + gi) * size + ri) * 3
+        val nr = (lut.rgb[o].coerceIn(0f, 1f) * 255f).roundToInt()
+        val ng = (lut.rgb[o + 1].coerceIn(0f, 1f) * 255f).roundToInt()
+        val nb = (lut.rgb[o + 2].coerceIn(0f, 1f) * 255f).roundToInt()
+        pixels[i] = (0xFF shl 24) or (nr shl 16) or (ng shl 8) or nb
+    }
+    return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
 }
 
 private data class VideoItem(
@@ -247,6 +534,7 @@ private fun LibraryScreen(
     videos: List<VideoItem>,
     onAllow: () -> Unit,
     onImport: () -> Unit,
+    onOpenSettings: () -> Unit,
     onOpen: (EditorTarget) -> Unit
 ) {
     Scaffold(
@@ -261,6 +549,12 @@ private fun LibraryScreen(
                     )
                 },
                 actions = {
+                    IconButton(onClick = onOpenSettings) {
+                        Icon(
+                            imageVector = Icons.Filled.Settings,
+                            contentDescription = "Settings"
+                        )
+                    }
                     IconButton(onClick = onImport) {
                         Icon(
                             imageVector = Icons.Filled.Add,
@@ -444,7 +738,7 @@ private fun SliderRow(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
     resetValue: Float = 0f,
-    format: (Float) -> String = { "%.0f".format(it) },
+    format: (Float) -> String = { val s = "%.0f".format(it); if (it > 0f) "+$s" else s },
     onValueChange: (Float) -> Unit
 ) {
     Column(modifier = Modifier.padding(top = 10.dp)) {
@@ -463,9 +757,21 @@ private fun SliderRow(
             )
         }
         val currentOnValueChange by rememberUpdatedState(onValueChange)
+        var lastTick by remember { mutableStateOf(0) }
+        val haptic = LocalHapticFeedback.current
         Slider(
             value = value.coerceIn(valueRange.start, valueRange.endInclusive),
-            onValueChange = onValueChange,
+            onValueChange = { raw ->
+                // Snap-to-zero detent plus haptic ticks while dragging.
+                val snapped = if (abs(raw) < 2.5f) 0f else raw
+                if (snapped == 0f && value != 0f) {
+                    haptic.performHapticFeedback(HapticFeedbackType.Confirm)
+                } else if (snapped.toInt() != lastTick) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                lastTick = snapped.toInt()
+                currentOnValueChange(snapped)
+            },
             valueRange = valueRange,
             modifier = Modifier.pointerInput(resetValue) {
                 // Intercept a second tap in the Initial pass and consume it,
@@ -711,29 +1017,180 @@ private fun PlaybackControls(player: ExoPlayer) {
     }
 }
 
+private sealed interface LutView {
+    object Folders : LutView
+    object Favorites : LutView
+    data class Folder(val uri: Uri) : LutView
+}
+
 @Composable
 private fun LutPanel(
     gradeState: MutableState<GradeState>,
     lutData: LutData?,
     lutName: String?,
     lutError: String?,
+    videoUri: Uri,
+    folders: List<Uri>,
+    favorites: Set<String>,
+    onToggleFavorite: (Uri) -> Unit,
     onImport: () -> Unit,
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    onApply: (Uri, String) -> Unit
 ) {
+    val context = LocalContext.current
     val grade = gradeState.value
-    if (lutData == null) {
+    var view by remember(folders) { mutableStateOf<LutView>(LutView.Folders) }
+    val frameBitmap by produceState<Bitmap?>(initialValue = null, videoUri) {
+        value = withContext(Dispatchers.IO) { loadFrameBitmap(context, videoUri) }
+    }
+
+    Column(modifier = Modifier.fillMaxSize()) {
+    when (val current = view) {
+        is LutView.Folders -> {
+            if (favorites.isNotEmpty()) {
+                Surface(
+                    onClick = { view = LutView.Favorites },
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Favorite,
+                            contentDescription = "Favourites",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "Favourites",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 10.dp)
+                        )
+                        Text(
+                            text = favorites.size.toString(),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+            if (folders.isEmpty()) {
+                Text(
+                    text = "No LUT folders yet. Add your LUT folders in Settings (gear icon on the home page), or import a single .cube below.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+            } else {
+                folders.forEach { folder ->
+                    val count by produceState(initialValue = 0, folder) {
+                        value = withContext(Dispatchers.IO) { scanLutFiles(context, folder).size }
+                    }
+                    Surface(
+                        onClick = { view = LutView.Folder(folder) },
+                        color = MaterialTheme.colorScheme.surfaceVariant,
+                        shape = MaterialTheme.shapes.large,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = treeDisplayName(folder),
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = "$count LUTs",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            Text(
+                                text = " ›",
+                                style = MaterialTheme.typography.bodyLarge,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = onImport,
+                modifier = Modifier.padding(top = 16.dp)
+            ) {
+                Text("Import .cube LUT")
+            }
+        }
+        is LutView.Favorites -> {
+            LutListHeader(title = "Favourites") { view = LutView.Folders }
+            val files = favorites.sorted().map { uriString ->
+                val uri = Uri.parse(uriString)
+                LutFile(queryDisplayName(context, uri) ?: uri.lastPathSegment ?: "LUT", uri)
+            }
+            LutGrid(
+                files = files,
+                frameBitmap = frameBitmap,
+                favorites = favorites,
+                onToggleFavorite = onToggleFavorite,
+                onApply = onApply,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        is LutView.Folder -> {
+            LutListHeader(title = treeDisplayName(current.uri)) { view = LutView.Folders }
+            val files by produceState(initialValue = emptyList(), current.uri) {
+                value = withContext(Dispatchers.IO) { scanLutFiles(context, current.uri) }
+            }
+            if (files.isEmpty()) {
+                Text(
+                    text = "No .cube files found in this folder.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+            } else {
+                LutGrid(
+                    files = files,
+                    frameBitmap = frameBitmap,
+                    favorites = favorites,
+                    onToggleFavorite = onToggleFavorite,
+                    onApply = onApply,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+    }
+
+    if (lutError != null) {
         Text(
-            text = "No LUT loaded. Import a .cube file — conversion LUTs (Samsung Log, Apple Log) go right after exposure/WB, before the Light controls.",
+            text = lutError,
             style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.padding(top = 8.dp)
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(top = 12.dp)
         )
-    } else {
+    }
+    if (lutData != null) {
         Text(
             text = lutName ?: "Loaded LUT",
             style = MaterialTheme.typography.bodyLarge,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.padding(top = 8.dp)
+            modifier = Modifier.padding(top = 16.dp),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
         SliderRow(
             label = "Intensity",
@@ -748,19 +1205,127 @@ private fun LutPanel(
             Text("Remove LUT")
         }
     }
-    if (lutError != null) {
+    }
+}
+
+@Composable
+private fun LutListHeader(title: String, onBack: () -> Unit) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(onClick = onBack) {
+            Icon(
+                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                contentDescription = "Back to LUT folders"
+            )
+        }
         Text(
-            text = lutError,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.padding(top = 8.dp)
+            text = title,
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
         )
     }
-    Button(
-        onClick = onImport,
-        modifier = Modifier.padding(top = 16.dp)
+}
+
+@Composable
+private fun LutGrid(
+    files: List<LutFile>,
+    frameBitmap: Bitmap?,
+    favorites: Set<String>,
+    onToggleFavorite: (Uri) -> Unit,
+    onApply: (Uri, String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    // Lazy so thumbnail LUT parses only run for visible items; composing
+    // every file in a folder at once OOMs on large (65^3) LUT packs.
+    LazyVerticalGrid(
+        columns = GridCells.Fixed(3),
+        modifier = modifier.padding(top = 12.dp),
+        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(bottom = 8.dp)
     ) {
-        Text("Import .cube LUT")
+        items(files, key = { it.uri.toString() }) { file ->
+            LutThumbItem(
+                file = file,
+                frameBitmap = frameBitmap,
+                isFavorite = file.uri.toString() in favorites,
+                onToggleFavorite = { onToggleFavorite(file.uri) },
+                onApply = { onApply(file.uri, file.name) },
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun LutThumbItem(
+    file: LutFile,
+    frameBitmap: Bitmap?,
+    isFavorite: Boolean,
+    onToggleFavorite: () -> Unit,
+    onApply: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val thumb by produceState<Bitmap?>(initialValue = null, file.uri, frameBitmap) {
+        val frame = frameBitmap
+        value = if (frame == null) {
+            null
+        } else {
+            withContext(lutThumbDispatcher) {
+                val lut = loadLutCached(context, file.uri)
+                if (lut == null) null else applyLutToBitmap(frame, lut)
+            }
+        }
+    }
+    Box(
+        modifier = modifier
+            .aspectRatio(1f)
+            .clip(MaterialTheme.shapes.medium)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .clickable { onApply() }
+    ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = file.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+        IconButton(
+            onClick = onToggleFavorite,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(6.dp)
+                .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+        ) {
+            Icon(
+                imageVector = Icons.Filled.Favorite,
+                contentDescription = if (isFavorite) "Remove from favourites" else "Favourite",
+                tint = if (isFavorite) MaterialTheme.colorScheme.primary else Color.White.copy(alpha = 0.85f),
+                modifier = Modifier.size(18.dp)
+            )
+        }
+        Text(
+            text = file.name,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier
+                .align(Alignment.BottomStart)
+                .fillMaxWidth()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .padding(horizontal = 6.dp, vertical = 3.dp)
+        )
     }
 }
 
@@ -772,7 +1337,7 @@ private fun LightPanel(gradeState: MutableState<GradeState>) {
         value = grade.exposure,
         valueRange = -100f..100f,
         onValueChange = { gradeState.value = grade.copy(exposure = it) },
-        format = { "%.2f EV".format(it / 50f) }
+        format = { "%+.2f EV".format(it / 50f) }
     )
     SliderRow("Contrast", grade.contrast, -100f..100f) { gradeState.value = grade.copy(contrast = it) }
     SliderRow("Highlights", grade.highlights, -100f..100f) { gradeState.value = grade.copy(highlights = it) }
@@ -842,17 +1407,33 @@ private fun CurvesPanel(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
+private fun EditorScreen(
+    target: EditorTarget,
+    initialSession: EditSession?,
+    onBack: () -> Unit
+) {
     val context = LocalContext.current
     var selectedTab by remember { mutableStateOf(ToolTabs[0]) }
     var controlsExpanded by remember { mutableStateOf(false) }
     var curveDragging by remember { mutableStateOf(false) }
     // State holders are passed down and read only inside leaf panels, so a
     // slider/curve drag recomposes just that panel — not the whole editor.
-    val gradeState = remember { mutableStateOf(GradeState()) }
-    val curvesState = remember { mutableStateOf(defaultCurves()) }
-    var lutUri by remember { mutableStateOf<Uri?>(null) }
-    var lutName by remember { mutableStateOf<String?>(null) }
+    val gradeState = remember(target.uri) {
+        mutableStateOf(initialSession?.grade ?: GradeState())
+    }
+    val curvesState = remember(target.uri) {
+        mutableStateOf(initialSession?.curves ?: defaultCurves())
+    }
+    var lutUri by remember(target.uri) {
+        mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
+    }
+    var lutName by remember(target.uri) { mutableStateOf<String?>(initialSession?.lutName) }
+    var lutFolders by remember { mutableStateOf(loadLutFolders(context)) }
+    var favorites by remember { mutableStateOf(loadFavorites(context)) }
+    var showExport by remember { mutableStateOf(false) }
+    var exportCodec by remember { mutableStateOf("HEVC 10-bit") }
+    var exportQuality by remember { mutableStateOf("Original") }
+    var exportResolution by remember { mutableStateOf("Source") }
     var lutData by remember { mutableStateOf<LutData?>(null) }
     var lutError by remember { mutableStateOf<String?>(null) }
 
@@ -917,11 +1498,26 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     // snapshotFlow reads state outside composition, so grade/curve changes
     // never recompose this screen — they just upload to the GPU (conflated
     // so a fast drag can't queue up stale uploads).
+    // Autosave only once something actually differs from how the editor
+    // opened, so merely opening a clip doesn't create a resume prompt.
+    val initialGradeSnapshot = gradeState.value
+    val initialCurvesSnapshot = curvesState.value
+    val initialLutUriString = initialSession?.lutUri
+    fun maybeSaveSession(g: GradeState, c: Map<String, List<Offset>>) {
+        if (g != initialGradeSnapshot ||
+            c != initialCurvesSnapshot ||
+            lutUri?.toString() != initialLutUriString
+        ) {
+            saveSession(context, target.uri.toString(), g, c, lutUri, lutName)
+        }
+    }
+
     LaunchedEffect(renderer) {
         snapshotFlow { gradeState.value }
             .conflate()
             .collect { g ->
                 renderer.uniforms = g.toUniforms()
+                maybeSaveSession(g, curvesState.value)
                 glViewHolder[0]?.requestRender()
             }
     }
@@ -930,6 +1526,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
             .conflate()
             .collect { c ->
                 renderer.setCurves(buildCurveTextureBytes(c))
+                maybeSaveSession(gradeState.value, c)
                 glViewHolder[0]?.requestRender()
             }
     }
@@ -959,6 +1556,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
             } else {
                 lutData = parsed
                 lutError = null
+                saveSession(context, target.uri.toString(), gradeState.value, curvesState.value, uri, lutName)
             }
         }
     }
@@ -995,13 +1593,125 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     val panelScroll = rememberScrollState()
     LaunchedEffect(selectedTab) { panelScroll.scrollTo(0) }
     val scrollFraction = (panelScroll.value / 600f).coerceIn(0f, 1f)
-    val videoWeight = if (controlsExpanded) {
+    val targetVideoWeight = if (controlsExpanded) {
         1.35f + (0.5f - 1.35f) * scrollFraction
     } else {
         2.4f
     }
+    val videoWeight by animateFloatAsState(
+        targetValue = targetVideoWeight,
+        animationSpec = tween(240),
+        label = "videoWeight"
+    )
     LaunchedEffect(videoWeight) {
         glViewHolder[0]?.requestRender()
+    }
+
+    if (showExport) {
+        ModalBottomSheet(
+            onDismissRequest = { showExport = false },
+            sheetState = rememberModalBottomSheetState()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 8.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = "Export",
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "Codec",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 20.dp)
+                )
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("HEVC 10-bit", "H.264").forEach { codec ->
+                        AssistChip(
+                            onClick = { exportCodec = codec },
+                            label = { Text(codec) },
+                            colors = if (codec == exportCodec) {
+                                AssistChipDefaults.assistChipColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    labelColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                AssistChipDefaults.assistChipColors()
+                            }
+                        )
+                    }
+                }
+                Text(
+                    text = "Quality",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 20.dp)
+                )
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Original", "High", "Medium", "Low").forEach { quality ->
+                        AssistChip(
+                            onClick = { exportQuality = quality },
+                            label = { Text(quality) },
+                            colors = if (quality == exportQuality) {
+                                AssistChipDefaults.assistChipColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    labelColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                AssistChipDefaults.assistChipColors()
+                            }
+                        )
+                    }
+                }
+                Text(
+                    text = "Resolution",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 20.dp)
+                )
+                Row(
+                    modifier = Modifier.padding(top = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    listOf("Source", "1440p", "1080p", "720p").forEach { resolution ->
+                        AssistChip(
+                            onClick = { exportResolution = resolution },
+                            label = { Text(resolution) },
+                            colors = if (resolution == exportResolution) {
+                                AssistChipDefaults.assistChipColors(
+                                    containerColor = MaterialTheme.colorScheme.primary,
+                                    labelColor = MaterialTheme.colorScheme.onPrimary
+                                )
+                            } else {
+                                AssistChipDefaults.assistChipColors()
+                            }
+                        )
+                    }
+                }
+                Button(
+                    onClick = {},
+                    enabled = false,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 24.dp)
+                ) {
+                    Text("Render video")
+                }
+                Text(
+                    text = "Rendering engine arrives in the next milestone — your grade, LUT and timeline will be baked into the export.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+        }
     }
 
     Scaffold(
@@ -1023,6 +1733,11 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Back to videos"
                         )
+                    }
+                },
+                actions = {
+                    TextButton(onClick = { showExport = true }) {
+                        Text("Export")
                     }
                 }
             )
@@ -1097,14 +1812,18 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                 }
             }
 
-            if (controlsExpanded) {
+            AnimatedVisibility(
+                visible = controlsExpanded,
+                enter = slideInVertically(initialOffsetY = { it / 3 }) + fadeIn(),
+                exit = slideOutVertically(targetOffsetY = { it / 3 }) + fadeOut(),
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(top = 12.dp)
+            ) {
             Surface(
                 color = MaterialTheme.colorScheme.surface,
                 shape = MaterialTheme.shapes.large,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .weight(1f)
-                    .padding(top = 12.dp)
+                modifier = Modifier.fillMaxSize()
             ) {
                 Column(
                     modifier = Modifier
@@ -1120,6 +1839,31 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                         // The curve canvas lives outside any scrollable so
                         // dragging points can never be stolen by scrolling.
                         CurvesPanel(curvesState) { curveDragging = it }
+                    } else if (selectedTab == "LUTs") {
+                        LutPanel(
+                            gradeState = gradeState,
+                            lutData = lutData,
+                            lutName = lutName,
+                            lutError = lutError,
+                            videoUri = target.uri,
+                            folders = lutFolders,
+                            favorites = favorites,
+                            onToggleFavorite = { uri ->
+                                val newFavorites = if (uri.toString() in favorites) {
+                                    favorites - uri.toString()
+                                } else {
+                                    favorites + uri.toString()
+                                }
+                                favorites = newFavorites
+                                saveFavorites(context, newFavorites)
+                            },
+                            onImport = { lutPicker.launch(arrayOf("*/*")) },
+                            onRemove = { lutUri = null },
+                            onApply = { uri, name ->
+                                lutUri = uri
+                                lutName = name
+                            }
+                        )
                     } else {
                     Column(
                         modifier = Modifier
@@ -1130,16 +1874,6 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                             )
                     ) {
                     when (selectedTab) {
-                        "LUTs" -> {
-                            LutPanel(
-                                gradeState = gradeState,
-                                lutData = lutData,
-                                lutName = lutName,
-                                lutError = lutError,
-                                onImport = { lutPicker.launch(arrayOf("*/*")) },
-                                onRemove = { lutUri = null }
-                            )
-                        }
                         "Light" -> {
                             LightPanel(gradeState)
                         }
@@ -1162,6 +1896,213 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun SettingsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    var folders by remember { mutableStateOf(loadLutFolders(context)) }
+    val accent = accentColorState.value
+    val background = backgroundColorState.value
+
+    val treeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            if (uri !in folders) {
+                folders = folders + uri
+                saveLutFolders(context, folders)
+            }
+        }
+    }
+
+    val accentOptions = listOf(
+        "Cyan" to Color(0xFF38E1FF),
+        "Violet" to Color(0xFFB388FF),
+        "Amber" to Color(0xFFFFC24B),
+        "Rose" to Color(0xFFFF6B8A),
+        "Green" to Color(0xFF7BE8A0),
+        "Blue" to Color(0xFF6BB8FF)
+    )
+    val backgroundOptions = listOf(
+        "Ink" to InkBackground,
+        "AMOLED" to Color.Black,
+        "Slate" to Color(0xFF10151C)
+    )
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Settings") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to videos"
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp)
+        ) {
+            Text(
+                text = "Appearance",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold
+            )
+            Text(
+                text = "Accent color",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(top = 16.dp)
+            )
+            Row(
+                modifier = Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                accentOptions.forEach { (name, color) ->
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(CircleShape)
+                                .background(color)
+                                .clickable {
+                                    accentColorState.value = color
+                                    appPrefs(context).edit()
+                                        .putInt("accent", color.toArgb())
+                                        .apply()
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (accent == color) {
+                                Text(
+                                    text = "✓",
+                                    color = Color.Black,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                        Text(
+                            text = name,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+            }
+            Text(
+                text = "Background",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(top = 20.dp)
+            )
+            Row(
+                modifier = Modifier.padding(top = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                backgroundOptions.forEach { (name, color) ->
+                    AssistChip(
+                        onClick = {
+                            backgroundColorState.value = color
+                            appPrefs(context).edit()
+                                .putInt("background", color.toArgb())
+                                .apply()
+                        },
+                        label = { Text(name) },
+                        colors = if (background == color) {
+                            AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                labelColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            AssistChipDefaults.assistChipColors()
+                        }
+                    )
+                }
+            }
+
+            Text(
+                text = "LUT folders",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Text(
+                text = "Folders you add here appear in the editor's LUTs tab, grouped by folder with live previews. Tap the heart on any LUT to favourite it.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            if (folders.isEmpty()) {
+                Text(
+                    text = "No LUT folders added yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+            } else {
+                folders.forEach { folder ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = treeDisplayName(folder),
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        TextButton(
+                            onClick = {
+                                folders = folders - folder
+                                saveLutFolders(context, folders)
+                            }
+                        ) {
+                            Text("Remove")
+                        }
+                    }
+                }
+            }
+            Button(
+                onClick = { treeLauncher.launch(null) },
+                modifier = Modifier.padding(top = 16.dp)
+            ) {
+                Text("Add LUT folder")
+            }
+
+            Text(
+                text = "About",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Text(
+                text = "McLogsome 0.1.0 — free forever, everything stays on your phone.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+        }
+    }
+}
+
 @Composable
 private fun McLogsomeApp() {
     val context = LocalContext.current
@@ -1175,6 +2116,9 @@ private fun McLogsomeApp() {
     var loading by remember { mutableStateOf(false) }
     var videos by remember { mutableStateOf<List<VideoItem>>(emptyList()) }
     var editorTarget by remember { mutableStateOf<EditorTarget?>(null) }
+    var editorSession by remember { mutableStateOf<EditSession?>(null) }
+    var pendingTarget by remember { mutableStateOf<EditorTarget?>(null) }
+    var showSettings by remember { mutableStateOf(false) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -1195,6 +2139,7 @@ private fun McLogsomeApp() {
             } catch (e: Exception) {
                 // Session grant still applies for playback right now.
             }
+            editorSession = null
             editorTarget = EditorTarget(uri = uri, name = "Imported video", width = 0, height = 0)
         }
     }
@@ -1207,13 +2152,61 @@ private fun McLogsomeApp() {
         }
     }
 
-    BackHandler(enabled = editorTarget != null) {
-        editorTarget = null
+    BackHandler(enabled = editorTarget != null || showSettings) {
+        if (showSettings && editorTarget == null) {
+            showSettings = false
+        } else {
+            editorTarget = null
+            editorSession = null
+        }
+    }
+
+    val pending = pendingTarget
+    if (pending != null) {
+        AlertDialog(
+            onDismissRequest = { pendingTarget = null },
+            title = { Text("Continue editing?") },
+            text = {
+                Text("You've already edited this video. Resume where you left off, or start over with a fresh grade?")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        editorSession = loadSession(context, pending.uri.toString())
+                        editorTarget = pending
+                        pendingTarget = null
+                    }
+                ) {
+                    Text("Resume")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        clearSession(context, pending.uri.toString())
+                        editorSession = null
+                        editorTarget = pending
+                        pendingTarget = null
+                    }
+                ) {
+                    Text("Start new")
+                }
+            }
+        )
     }
 
     val target = editorTarget
     if (target != null) {
-        EditorScreen(target = target, onBack = { editorTarget = null })
+        EditorScreen(
+            target = target,
+            initialSession = editorSession,
+            onBack = {
+                editorTarget = null
+                editorSession = null
+            }
+        )
+    } else if (showSettings) {
+        SettingsScreen(onBack = { showSettings = false })
     } else {
         LibraryScreen(
             granted = granted,
@@ -1222,7 +2215,15 @@ private fun McLogsomeApp() {
             videos = videos,
             onAllow = { permissionLauncher.launch(permission) },
             onImport = { importLauncher.launch(arrayOf("video/*")) },
-            onOpen = { editorTarget = it }
+            onOpenSettings = { showSettings = true },
+            onOpen = { clicked ->
+                if (hasSession(context, clicked.uri.toString())) {
+                    pendingTarget = clicked
+                } else {
+                    editorSession = null
+                    editorTarget = clicked
+                }
+            }
         )
     }
 }
@@ -1231,8 +2232,14 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        val prefs = appPrefs(this)
+        accentColorState.value = Color(prefs.getInt("accent", Accent.toArgb()))
+        backgroundColorState.value = Color(prefs.getInt("background", InkBackground.toArgb()))
         setContent {
-            McLogsomeTheme {
+            McLogsomeTheme(
+                accent = accentColorState.value,
+                background = backgroundColorState.value
+            ) {
                 McLogsomeApp()
             }
         }
