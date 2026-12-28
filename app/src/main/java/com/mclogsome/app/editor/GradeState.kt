@@ -82,13 +82,14 @@ fun defaultCurves(): Map<String, List<Offset>> =
     CurveChannels.associateWith { defaultCurvePoints() }
 
 fun evalCurve(points: List<Offset>, x: Float): Float {
+    // Points are kept sorted by x (drag clamping preserves order), so no
+    // sort is needed on this hot path (called ~1000x per texture build).
     if (points.isEmpty()) return x
-    val sorted = points.sortedBy { it.x }
-    if (x <= sorted.first().x) return sorted.first().y.coerceIn(0f, 1f)
-    if (x >= sorted.last().x) return sorted.last().y.coerceIn(0f, 1f)
-    for (i in 0 until sorted.size - 1) {
-        val a = sorted[i]
-        val b = sorted[i + 1]
+    if (x <= points.first().x) return points.first().y.coerceIn(0f, 1f)
+    if (x >= points.last().x) return points.last().y.coerceIn(0f, 1f)
+    for (i in 0 until points.size - 1) {
+        val a = points[i]
+        val b = points[i + 1]
         if (x in a.x..b.x) {
             val t = if (b.x - a.x == 0f) 0f else (x - a.x) / (b.x - a.x)
             return (a.y + (b.y - a.y) * t).coerceIn(0f, 1f)
@@ -103,15 +104,22 @@ fun buildCurveTextureBytes(curves: Map<String, List<Offset>>): ByteArray {
     val red = curves["Red"] ?: defaultCurvePoints()
     val green = curves["Green"] ?: defaultCurvePoints()
     val blue = curves["Blue"] ?: defaultCurvePoints()
+    // Precompute one 256-entry table per curve, then compose by lookup:
+    // ~1000 evaluations total instead of ~1500 nested ones per build.
+    fun table(pts: List<Offset>): FloatArray =
+        FloatArray(256) { evalCurve(pts, it / 255f) }
+    val masterTable = table(master)
+    val redTable = table(red)
+    val greenTable = table(green)
+    val blueTable = table(blue)
     val bytes = ByteArray(256 * 4)
     for (i in 0..255) {
-        val x = i / 255f
-        val r = evalCurve(master, evalCurve(red, x))
-        val g = evalCurve(master, evalCurve(green, x))
-        val b = evalCurve(master, evalCurve(blue, x))
-        bytes[i * 4] = (r * 255f).roundToInt().coerceIn(0, 255).toByte()
-        bytes[i * 4 + 1] = (g * 255f).roundToInt().coerceIn(0, 255).toByte()
-        bytes[i * 4 + 2] = (b * 255f).roundToInt().coerceIn(0, 255).toByte()
+        bytes[i * 4] = (masterTable[(redTable[i] * 255f).roundToInt().coerceIn(0, 255)] * 255f)
+            .roundToInt().coerceIn(0, 255).toByte()
+        bytes[i * 4 + 1] = (masterTable[(greenTable[i] * 255f).roundToInt().coerceIn(0, 255)] * 255f)
+            .roundToInt().coerceIn(0, 255).toByte()
+        bytes[i * 4 + 2] = (masterTable[(blueTable[i] * 255f).roundToInt().coerceIn(0, 255)] * 255f)
+            .roundToInt().coerceIn(0, 255).toByte()
         bytes[i * 4 + 3] = 255.toByte()
     }
     return bytes

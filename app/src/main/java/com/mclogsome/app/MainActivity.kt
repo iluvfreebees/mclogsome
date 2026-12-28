@@ -23,8 +23,6 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.animation.core.animateFloatAsState
@@ -72,8 +70,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -86,6 +87,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -110,6 +113,7 @@ import com.mclogsome.app.editor.evalCurve
 import com.mclogsome.app.editor.parseCubeLut
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.conflate
 import kotlinx.coroutines.withContext
 
 private val InkBackground = Color(0xFF0B0D10)
@@ -476,6 +480,15 @@ private fun CurveEditor(
     onDraggingChange: (Boolean) -> Unit = {}
 ) {
     var dragIndex by remember(channel) { mutableStateOf(-1) }
+    var lastTapTimeMs by remember(channel) { mutableStateOf(0L) }
+    var lastTapX by remember(channel) { mutableStateOf(0f) }
+    var lastTapY by remember(channel) { mutableStateOf(0f) }
+    // Latest values via updatedState so the gesture detector never restarts
+    // mid-drag when points change (that restart was the stutter).
+    val currentPoints by rememberUpdatedState(points)
+    val currentOnPointsChange by rememberUpdatedState(onPointsChange)
+    val currentOnReset by rememberUpdatedState(onReset)
+    val currentOnDraggingChange by rememberUpdatedState(onDraggingChange)
     val gridColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)
     val lineColor = MaterialTheme.colorScheme.primary
     val pointColor = MaterialTheme.colorScheme.onSurface
@@ -487,56 +500,66 @@ private fun CurveEditor(
             .clip(MaterialTheme.shapes.large)
             .background(MaterialTheme.colorScheme.surfaceVariant)
             .pointerInput(channel) {
-                detectTapGestures(onDoubleTap = { onReset() })
-            }
-            .pointerInput(channel, points) {
                 val inset = minOf(size.width, size.height) * 0.09f
-                fun toPx(p: Offset): Offset = Offset(
-                    x = inset + p.x * (size.width - 2 * inset),
-                    y = size.height - inset - p.y * (size.height - 2 * inset)
-                )
                 fun toNormalized(o: Offset): Offset = Offset(
                     x = ((o.x - inset) / (size.width - 2 * inset)).coerceIn(0f, 1f),
                     y = (1f - (o.y - inset) / (size.height - 2 * inset)).coerceIn(0f, 1f)
                 )
-                detectDragGestures(
-                    onDragStart = { offset ->
-                        onDraggingChange(true)
-                        val n = toNormalized(offset)
-                        dragIndex = points.indices.minByOrNull { i ->
-                            val p = points[i]
+                awaitPointerEventScope {
+                    while (true) {
+                        val down = awaitPointerEvent(PointerEventPass.Main)
+                            .changes.firstOrNull { it.changedToDown() } ?: continue
+                        val n = toNormalized(down.position)
+                        val isDoubleTap = down.uptimeMillis - lastTapTimeMs < 300 &&
+                            kotlin.math.abs(n.x - lastTapX) < 0.08f &&
+                            kotlin.math.abs(n.y - lastTapY) < 0.08f
+                        lastTapTimeMs = down.uptimeMillis
+                        lastTapX = n.x
+                        lastTapY = n.y
+                        dragIndex = currentPoints.indices.minByOrNull { i ->
+                            val p = currentPoints[i]
                             (p.x - n.x) * (p.x - n.x) + (p.y - n.y) * (p.y - n.y)
                         } ?: -1
-                    },
-                    onDrag = { change, _ ->
-                        change.consume()
-                        val idx = dragIndex
-                        if (idx in points.indices) {
-                            val n = toNormalized(change.position)
-                            val current = points[idx]
-                            var nx = n.x
-                            var ny = n.y
-                            if (idx == 0 || idx == points.lastIndex) {
-                                nx = current.x
-                            } else {
-                                val minX = points[idx - 1].x + 0.02f
-                                val maxX = points[idx + 1].x - 0.02f
-                                nx = nx.coerceIn(minX, maxX)
+                        down.consume()
+                        if (isDoubleTap) {
+                            currentOnReset()
+                            while (true) {
+                                val e = awaitPointerEvent(PointerEventPass.Main)
+                                val c = e.changes.firstOrNull { it.id == down.id }
+                                if (c == null || !c.pressed) break
+                                c.consume()
                             }
-                            val updated = points.toMutableList()
-                            updated[idx] = Offset(nx, ny)
-                            onPointsChange(updated)
+                            continue
                         }
-                    },
-                    onDragEnd = {
+                        currentOnDraggingChange(true)
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Main)
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            val idx = dragIndex
+                            val pts = currentPoints
+                            if (idx in pts.indices) {
+                                val nn = toNormalized(change.position)
+                                val cur = pts[idx]
+                                var nx = nn.x
+                                if (idx == 0 || idx == pts.lastIndex) {
+                                    nx = cur.x
+                                } else {
+                                    nx = nx.coerceIn(
+                                        pts[idx - 1].x + 0.02f,
+                                        pts[idx + 1].x - 0.02f
+                                    )
+                                }
+                                val updated = pts.toMutableList()
+                                updated[idx] = Offset(nx, nn.y)
+                                currentOnPointsChange(updated)
+                            }
+                            change.consume()
+                            if (!change.pressed) break
+                        }
                         dragIndex = -1
-                        onDraggingChange(false)
-                    },
-                    onDragCancel = {
-                        dragIndex = -1
-                        onDraggingChange(false)
+                        currentOnDraggingChange(false)
                     }
-                )
+                }
             }
     ) {
         Canvas(modifier = Modifier.fillMaxSize()) {
@@ -595,6 +618,215 @@ private fun CurveEditor(
     }
 }
 
+@Composable
+private fun PlaybackControls(player: ExoPlayer) {
+    var isPlaying by remember(player) { mutableStateOf(false) }
+    var positionMs by remember(player) { mutableStateOf(0L) }
+    var durationMs by remember(player) { mutableStateOf(0L) }
+    var scrubPos by remember(player) { mutableStateOf<Float?>(null) }
+
+    LaunchedEffect(player) {
+        while (true) {
+            positionMs = player.currentPosition
+            val d = player.duration
+            if (d > 0) durationMs = d
+            isPlaying = player.isPlaying
+            delay(200)
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 8.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        IconButton(
+            onClick = {
+                if (player.isPlaying) player.pause() else player.play()
+            }
+        ) {
+            if (isPlaying) {
+                Icon(
+                    painter = painterResource(R.drawable.ic_pause),
+                    contentDescription = "Pause",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Filled.PlayArrow,
+                    contentDescription = "Play",
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+        Slider(
+            value = scrubPos ?: positionMs.toFloat(),
+            onValueChange = { scrubPos = it },
+            onValueChangeFinished = {
+                scrubPos?.let { player.seekTo(it.toLong()) }
+                scrubPos = null
+            },
+            valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
+            enabled = durationMs > 0,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = "${formatDuration(scrubPos?.toLong() ?: positionMs)} / ${formatDuration(durationMs)}",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(start = 8.dp)
+        )
+    }
+}
+
+@Composable
+private fun LutPanel(
+    gradeState: MutableState<GradeState>,
+    lutData: LutData?,
+    lutName: String?,
+    lutError: String?,
+    onImport: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val grade = gradeState.value
+    if (lutData == null) {
+        Text(
+            text = "No LUT loaded. Import a .cube file — conversion LUTs (Samsung Log, Apple Log) go right after exposure/WB, before the Light controls.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    } else {
+        Text(
+            text = lutName ?: "Loaded LUT",
+            style = MaterialTheme.typography.bodyLarge,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+        SliderRow(
+            label = "Intensity",
+            value = grade.lutIntensity,
+            valueRange = 0f..100f,
+            onValueChange = { gradeState.value = grade.copy(lutIntensity = it) }
+        )
+        TextButton(
+            onClick = onRemove,
+            modifier = Modifier.padding(top = 8.dp)
+        ) {
+            Text("Remove LUT")
+        }
+    }
+    if (lutError != null) {
+        Text(
+            text = lutError,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.error,
+            modifier = Modifier.padding(top = 8.dp)
+        )
+    }
+    Button(
+        onClick = onImport,
+        modifier = Modifier.padding(top = 16.dp)
+    ) {
+        Text("Import .cube LUT")
+    }
+}
+
+@Composable
+private fun LightPanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    SliderRow(
+        label = "Exposure",
+        value = grade.exposure,
+        valueRange = -100f..100f,
+        onValueChange = { gradeState.value = grade.copy(exposure = it) },
+        format = { "%.2f EV".format(it / 50f) }
+    )
+    SliderRow("Contrast", grade.contrast, -100f..100f) { gradeState.value = grade.copy(contrast = it) }
+    SliderRow("Highlights", grade.highlights, -100f..100f) { gradeState.value = grade.copy(highlights = it) }
+    SliderRow("Shadows", grade.shadows, -100f..100f) { gradeState.value = grade.copy(shadows = it) }
+    SliderRow("Whites", grade.whites, -100f..100f) { gradeState.value = grade.copy(whites = it) }
+    SliderRow("Blacks", grade.blacks, -100f..100f) { gradeState.value = grade.copy(blacks = it) }
+    SliderRow("Temperature", grade.temperature, -100f..100f) { gradeState.value = grade.copy(temperature = it) }
+    SliderRow("Tint", grade.tint, -100f..100f) { gradeState.value = grade.copy(tint = it) }
+}
+
+@Composable
+private fun ColorPanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    SliderRow("Saturation", grade.saturation, -100f..100f) { gradeState.value = grade.copy(saturation = it) }
+    SliderRow("Vibrance", grade.vibrance, -100f..100f) { gradeState.value = grade.copy(vibrance = it) }
+}
+
+@Composable
+private fun DetailPanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
+    SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
+    SliderRow("Sharpness", grade.sharpness, 0f..100f) { gradeState.value = grade.copy(sharpness = it) }
+    SliderRow("Clarity", grade.clarity, 0f..100f) { gradeState.value = grade.copy(clarity = it) }
+}
+
+@Composable
+private fun EffectsPanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    SliderRow("Vignette", grade.vignette, 0f..100f) { gradeState.value = grade.copy(vignette = it) }
+    SliderRow("Fade", grade.fade, 0f..100f) { gradeState.value = grade.copy(fade = it) }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun CurvesPanel(
+    curvesState: MutableState<Map<String, List<Offset>>>,
+    channelState: MutableState<String>,
+    onDraggingChange: (Boolean) -> Unit
+) {
+    val curves = curvesState.value
+    val channel = channelState.value
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 12.dp)
+            .horizontalScroll(rememberScrollState())
+    ) {
+        CurveChannels.forEach { name ->
+            AssistChip(
+                onClick = { channelState.value = name },
+                label = { Text(name) },
+                colors = if (name == channel) {
+                    AssistChipDefaults.assistChipColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        labelColor = MaterialTheme.colorScheme.onPrimary
+                    )
+                } else {
+                    AssistChipDefaults.assistChipColors()
+                },
+                modifier = Modifier.padding(end = 8.dp)
+            )
+        }
+    }
+    Box(modifier = Modifier.padding(top = 12.dp)) {
+        CurveEditor(
+            channel = channel,
+            points = curves[channel] ?: defaultCurvePoints(),
+            onPointsChange = { updated ->
+                curvesState.value = curvesState.value + (channel to updated)
+            },
+            onReset = {
+                curvesState.value = curvesState.value + (channel to defaultCurvePoints())
+            },
+            onDraggingChange = onDraggingChange
+        )
+    }
+    Text(
+        text = "Drag points to shape the curve. Double-tap to reset this channel.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp)
+    )
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
@@ -602,18 +834,17 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
     var selectedTab by remember { mutableStateOf(ToolTabs[0]) }
     var controlsExpanded by remember { mutableStateOf(false) }
     var curveDragging by remember { mutableStateOf(false) }
-    var grade by remember { mutableStateOf(GradeState()) }
-    var curves by remember { mutableStateOf(defaultCurves()) }
-    var curveChannel by remember { mutableStateOf("Master") }
+    // State holders are passed down and read only inside leaf panels, so a
+    // slider/curve drag recomposes just that panel — not the whole editor.
+    val gradeState = remember { mutableStateOf(GradeState()) }
+    val curvesState = remember { mutableStateOf(defaultCurves()) }
+    val curveChannelState = remember { mutableStateOf("Master") }
     var lutUri by remember { mutableStateOf<Uri?>(null) }
     var lutName by remember { mutableStateOf<String?>(null) }
     var lutData by remember { mutableStateOf<LutData?>(null) }
     var lutError by remember { mutableStateOf<String?>(null) }
 
-    var isPlaying by remember { mutableStateOf(false) }
-    var positionMs by remember { mutableStateOf(0L) }
-    var durationMs by remember { mutableStateOf(0L) }
-    var scrubPos by remember { mutableStateOf<Float?>(null) }
+    // Playback position state lives inside PlaybackControls.
 
     var openAutoplay by remember { mutableStateOf(false) }
     val player = remember(target.uri, context) {
@@ -656,15 +887,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
         onDispose { player.removeListener(listener) }
     }
 
-    LaunchedEffect(player) {
-        while (true) {
-            positionMs = player.currentPosition
-            val d = player.duration
-            if (d > 0) durationMs = d
-            isPlaying = player.isPlaying
-            delay(200)
-        }
-    }
+    // Playback polling lives in PlaybackControls.
 
     // First-frame handling lives in the player listener above: the clip
     // auto-plays on open and pauses itself on the first rendered frame.
@@ -679,13 +902,24 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
         glViewHolder[0]?.requestRender()
     }
 
-    LaunchedEffect(grade) {
-        renderer.uniforms = grade.toUniforms()
-        glViewHolder[0]?.requestRender()
+    // snapshotFlow reads state outside composition, so grade/curve changes
+    // never recompose this screen — they just upload to the GPU (conflated
+    // so a fast drag can't queue up stale uploads).
+    LaunchedEffect(renderer) {
+        snapshotFlow { gradeState.value }
+            .conflate()
+            .collect { g ->
+                renderer.uniforms = g.toUniforms()
+                glViewHolder[0]?.requestRender()
+            }
     }
-    LaunchedEffect(curves) {
-        renderer.setCurves(buildCurveTextureBytes(curves))
-        glViewHolder[0]?.requestRender()
+    LaunchedEffect(renderer) {
+        snapshotFlow { curvesState.value }
+            .conflate()
+            .collect { c ->
+                renderer.setCurves(buildCurveTextureBytes(c))
+                glViewHolder[0]?.requestRender()
+            }
     }
     LaunchedEffect(lutData) {
         renderer.setLut(lutData)
@@ -816,49 +1050,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                IconButton(
-                    onClick = {
-                        if (player.isPlaying) player.pause() else player.play()
-                    }
-                ) {
-                    if (isPlaying) {
-                        Icon(
-                            painter = painterResource(R.drawable.ic_pause),
-                            contentDescription = "Pause",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    } else {
-                        Icon(
-                            imageVector = Icons.Filled.PlayArrow,
-                            contentDescription = "Play",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-                Slider(
-                    value = scrubPos ?: positionMs.toFloat(),
-                    onValueChange = { scrubPos = it },
-                    onValueChangeFinished = {
-                        scrubPos?.let { player.seekTo(it.toLong()) }
-                        scrubPos = null
-                    },
-                    valueRange = 0f..durationMs.toFloat().coerceAtLeast(1f),
-                    enabled = durationMs > 0,
-                    modifier = Modifier.weight(1f)
-                )
-                Text(
-                    text = "${formatDuration(scrubPos?.toLong() ?: positionMs)} / ${formatDuration(durationMs)}",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(start = 8.dp)
-                )
-            }
+            PlaybackControls(player)
 
             Row(
                 modifier = Modifier
@@ -921,47 +1113,7 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                     if (selectedTab == "Curves") {
                         // The curve canvas lives outside any scrollable so
                         // dragging points can never be stolen by scrolling.
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(top = 12.dp)
-                                .horizontalScroll(rememberScrollState())
-                        ) {
-                            CurveChannels.forEach { channel ->
-                                AssistChip(
-                                    onClick = { curveChannel = channel },
-                                    label = { Text(channel) },
-                                    colors = if (channel == curveChannel) {
-                                        AssistChipDefaults.assistChipColors(
-                                            containerColor = MaterialTheme.colorScheme.primary,
-                                            labelColor = MaterialTheme.colorScheme.onPrimary
-                                        )
-                                    } else {
-                                        AssistChipDefaults.assistChipColors()
-                                    },
-                                    modifier = Modifier.padding(end = 8.dp)
-                                )
-                            }
-                        }
-                        Box(modifier = Modifier.padding(top = 12.dp)) {
-                            CurveEditor(
-                                channel = curveChannel,
-                                points = curves[curveChannel] ?: defaultCurvePoints(),
-                                onPointsChange = { updated ->
-                                    curves = curves + (curveChannel to updated)
-                                },
-                                onReset = {
-                                    curves = curves + (curveChannel to defaultCurvePoints())
-                                },
-                                onDraggingChange = { curveDragging = it }
-                            )
-                        }
-                        Text(
-                            text = "Drag points to shape the curve. Double-tap to reset this channel.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.padding(top = 8.dp)
-                        )
+                        CurvesPanel(curvesState, curveChannelState) { curveDragging = it }
                     } else {
                     Column(
                         modifier = Modifier
@@ -973,119 +1125,26 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
                     ) {
                     when (selectedTab) {
                         "LUTs" -> {
-                            if (lutData == null) {
-                                Text(
-                                    text = "No LUT loaded. Import a .cube file — conversion LUTs (Samsung Log, Apple Log) go right after exposure/WB, before the Light controls.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.padding(top = 8.dp)
-                                )
-                            } else {
-                                Text(
-                                    text = lutName ?: "Loaded LUT",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    fontWeight = FontWeight.SemiBold,
-                                    modifier = Modifier.padding(top = 8.dp)
-                                )
-                                SliderRow(
-                                    label = "Intensity",
-                                    value = grade.lutIntensity,
-                                    valueRange = 0f..100f,
-                                    onValueChange = { grade = grade.copy(lutIntensity = it) }
-                                )
-                                TextButton(
-                                    onClick = { lutUri = null },
-                                    modifier = Modifier.padding(top = 8.dp)
-                                ) {
-                                    Text("Remove LUT")
-                                }
-                            }
-                            if (lutError != null) {
-                                Text(
-                                    text = lutError!!,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.error,
-                                    modifier = Modifier.padding(top = 8.dp)
-                                )
-                            }
-                            Button(
-                                onClick = { lutPicker.launch(arrayOf("*/*")) },
-                                modifier = Modifier.padding(top = 16.dp)
-                            ) {
-                                Text("Import .cube LUT")
-                            }
+                            LutPanel(
+                                gradeState = gradeState,
+                                lutData = lutData,
+                                lutName = lutName,
+                                lutError = lutError,
+                                onImport = { lutPicker.launch(arrayOf("*/*")) },
+                                onRemove = { lutUri = null }
+                            )
                         }
                         "Light" -> {
-                            SliderRow(
-                                label = "Exposure",
-                                value = grade.exposure,
-                                valueRange = -100f..100f,
-                                onValueChange = { grade = grade.copy(exposure = it) },
-                                format = { "%.2f EV".format(it / 50f) }
-                            )
-                            SliderRow("Contrast", grade.contrast, -100f..100f) { grade = grade.copy(contrast = it) }
-                            SliderRow("Highlights", grade.highlights, -100f..100f) { grade = grade.copy(highlights = it) }
-                            SliderRow("Shadows", grade.shadows, -100f..100f) { grade = grade.copy(shadows = it) }
-                            SliderRow("Whites", grade.whites, -100f..100f) { grade = grade.copy(whites = it) }
-                            SliderRow("Blacks", grade.blacks, -100f..100f) { grade = grade.copy(blacks = it) }
-                            SliderRow("Temperature", grade.temperature, -100f..100f) { grade = grade.copy(temperature = it) }
-                            SliderRow("Tint", grade.tint, -100f..100f) { grade = grade.copy(tint = it) }
+                            LightPanel(gradeState)
                         }
                         "Color" -> {
-                            SliderRow("Saturation", grade.saturation, -100f..100f) { grade = grade.copy(saturation = it) }
-                            SliderRow("Vibrance", grade.vibrance, -100f..100f) { grade = grade.copy(vibrance = it) }
-                        }
-                        "Curves" -> {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(top = 12.dp)
-                                    .horizontalScroll(rememberScrollState())
-                            ) {
-                                CurveChannels.forEach { channel ->
-                                    AssistChip(
-                                        onClick = { curveChannel = channel },
-                                        label = { Text(channel) },
-                                        colors = if (channel == curveChannel) {
-                                            AssistChipDefaults.assistChipColors(
-                                                containerColor = MaterialTheme.colorScheme.primary,
-                                                labelColor = MaterialTheme.colorScheme.onPrimary
-                                            )
-                                        } else {
-                                            AssistChipDefaults.assistChipColors()
-                                        },
-                                        modifier = Modifier.padding(end = 8.dp)
-                                    )
-                                }
-                            }
-                            Box(modifier = Modifier.padding(top = 12.dp)) {
-                                CurveEditor(
-                                    channel = curveChannel,
-                                    points = curves[curveChannel] ?: defaultCurvePoints(),
-                                    onPointsChange = { updated ->
-                                        curves = curves + (curveChannel to updated)
-                                    },
-                                    onReset = {
-                                        curves = curves + (curveChannel to defaultCurvePoints())
-                                    }
-                                )
-                            }
-                            Text(
-                                text = "Drag points to shape the curve. Double-tap to reset this channel.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 8.dp)
-                            )
+                            ColorPanel(gradeState)
                         }
                         "Detail" -> {
-                            SliderRow("Denoise", grade.denoise, 0f..100f) { grade = grade.copy(denoise = it) }
-                            SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { grade = grade.copy(colorDenoise = it) }
-                            SliderRow("Sharpness", grade.sharpness, 0f..100f) { grade = grade.copy(sharpness = it) }
-                            SliderRow("Clarity", grade.clarity, 0f..100f) { grade = grade.copy(clarity = it) }
+                            DetailPanel(gradeState)
                         }
                         "Effects" -> {
-                            SliderRow("Vignette", grade.vignette, 0f..100f) { grade = grade.copy(vignette = it) }
-                            SliderRow("Fade", grade.fade, 0f..100f) { grade = grade.copy(fade = it) }
+                            EffectsPanel(gradeState)
                         }
                     }
                     }
