@@ -290,14 +290,19 @@ class GradeRenderer(
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)
-        uniform1f("uFade", u.fade)
         uniform1f("uHueShift", u.hueShift)
         uniform1f("uTextureAmt", u.texture)
         uniform1f("uDehaze", u.dehaze)
         uniform1f("uGrain", u.grain)
-        uniform1f("uGlow", u.glow)
+        uniform1f("uGrainSize", u.grainSize)
+        uniform1f("uGrainRoughness", u.grainRoughness)
         uniform1f("uBloom", u.bloom)
+        uniform1f("uBloomTemp", u.bloomTemp)
         uniform1f("uStreaks", u.streaks)
+        uniform1f("uStreakLength", u.streakLength)
+        uniform1f("uStreakSoftness", u.streakSoftness)
+        uniform1f("uStreakSharpness", u.streakSharpness)
+        uniform1f("uStreakTemp", u.streakTemp)
         uniform3f("uTintShadow", tintShadow)
         uniform3f("uTintMid", tintMid)
         uniform3f("uTintHigh", tintHigh)
@@ -500,14 +505,19 @@ class GradeRenderer(
             uniform float uSharpness;
             uniform float uClarity;
             uniform float uVignette;
-            uniform float uFade;
             uniform float uHueShift;
             uniform float uTextureAmt;
             uniform float uDehaze;
             uniform float uGrain;
-            uniform float uGlow;
+            uniform float uGrainSize;
+            uniform float uGrainRoughness;
             uniform float uBloom;
+            uniform float uBloomTemp;
             uniform float uStreaks;
+            uniform float uStreakLength;
+            uniform float uStreakSoftness;
+            uniform float uStreakSharpness;
+            uniform float uStreakTemp;
             uniform vec3 uTintShadow;
             uniform vec3 uTintMid;
             uniform vec3 uTintHigh;
@@ -625,6 +635,17 @@ class GradeRenderer(
                     hsl.z = clamp(hsl.z * (1.0 + (lShift / wSum) / 100.0), 0.0, 1.0);
                 }
                 return hsl2rgb(hsl);
+            }
+
+            float hash12(vec2 p) {
+                vec3 p3 = fract(vec3(p.xyx) * 0.1031);
+                p3 += dot(p3, p3.yzx + 33.33);
+                return fract((p3.x + p3.y) * p3.z);
+            }
+
+            vec3 tempTint(float temp) {
+                float f = clamp(temp / 100.0 * 0.5 + 0.5, 0.0, 1.0);
+                return mix(vec3(0.8, 0.9, 1.25), vec3(1.3, 1.05, 0.7), f);
             }
 
             vec2 cropUv(vec2 uv) {
@@ -768,25 +789,23 @@ class GradeRenderer(
                     color *= 1.0 - dh * 0.18 * (1.0 - ld);
                 }
 
-                // Glow: bleed blurred highlights back into the image.
-                if (uGlow > 0.5) {
-                    vec3 nearBlur2 = (
-                        sampleVideo(baseUv + vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(baseUv - vec2(uTexel.x * 3.0, 0.0)) +
-                        sampleVideo(baseUv + vec2(0.0, uTexel.y * 3.0)) +
-                        sampleVideo(baseUv - vec2(0.0, uTexel.y * 3.0))
-                    ) * 0.25;
-                    float hl = smoothstep(0.55, 1.0, luma(color));
-                    color += nearBlur2 * hl * uGlow * 0.012;
+                // Bloom: bright edges bleed softly (sun through leaves).
+                // Threshold is low (0.58) because LOG highlights sit well
+                // below display-white; rings reach far so the halo spreads.
+                if (uBloom > 0.5) {
+                    vec3 acc = max(color - vec3(0.58), 0.0);
+                    float rings[4] = float[4](4.0, 12.0, 32.0, 80.0);
+                    for (int i = 0; i < 4; i++) {
+                        float r = rings[i];
+                        acc += max(sampleVideo(baseUv + vec2(uTexel.x * r, 0.0)) - vec3(0.58), 0.0);
+                        acc += max(sampleVideo(baseUv - vec2(uTexel.x * r, 0.0)) - vec3(0.58), 0.0);
+                        acc += max(sampleVideo(baseUv + vec2(0.0, uTexel.y * r)) - vec3(0.58), 0.0);
+                        acc += max(sampleVideo(baseUv - vec2(0.0, uTexel.y * r)) - vec3(0.58), 0.0);
+                    }
+                    acc /= 17.0;
+                    color += acc * tempTint(uBloomTemp) * (uBloom / 100.0) * 14.0;
                 }
 
-                // Fade + vignette last.
-                if (uFade > 0.5) {
-                    float f = clamp(uFade / 100.0, 0.0, 1.0);
-                    float l3 = luma(color);
-                    color = mix(color, vec3(l3), f * 0.35);
-                    color += vec3(0.06 * f) * (1.0 - l3);
-                }
                 if (abs(uVignette) > 0.5) {
                     float d = distance(vUv, vec2(0.5));
                     float vig = clamp(uVignette / 100.0, -1.0, 1.0);
@@ -794,38 +813,26 @@ class GradeRenderer(
                     color *= factor;
                 }
 
-                // Bloom: wide soft highlight bleed.
-                if (uBloom > 0.5) {
-                    vec3 wide = vec3(0.0);
-                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, 0.0));
-                    wide += sampleVideo(baseUv - vec2(uTexel.x * 6.0, 0.0));
-                    wide += sampleVideo(baseUv + vec2(0.0, uTexel.y * 6.0));
-                    wide += sampleVideo(baseUv - vec2(0.0, uTexel.y * 6.0));
-                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, uTexel.y * 6.0));
-                    wide += sampleVideo(baseUv + vec2(-uTexel.x * 6.0, uTexel.y * 6.0));
-                    wide += sampleVideo(baseUv + vec2(uTexel.x * 6.0, -uTexel.y * 6.0));
-                    wide += sampleVideo(baseUv + vec2(-uTexel.x * 6.0, -uTexel.y * 6.0));
-                    wide /= 8.0;
-                    float hlBloom = smoothstep(0.55, 1.0, luma(color));
-                    color += wide * hlBloom * uBloom * 0.02;
-                }
-
-                // Light streaks: anamorphic horizontal smear of highlights.
+                // Light streaks: anamorphic horizontal flare from sharp highlights.
+                // Length scales the taps, softness widens the falloff,
+                // sharpness raises the brightness threshold, temp tints it.
                 if (uStreaks > 0.5) {
+                    float lenScale = 0.2 + (uStreakLength / 100.0) * 2.8;
+                    float soft = uStreakSoftness / 100.0;
+                    float thr = mix(0.35, 0.8, uStreakSharpness / 100.0);
+                    float hlStreak = smoothstep(thr, thr + 0.3, luma(color));
                     vec3 streak = vec3(0.0);
-                    streak += sampleVideo(baseUv + vec2(uTexel.x * 6.0, 0.0));
-                    streak += sampleVideo(baseUv - vec2(uTexel.x * 6.0, 0.0));
-                    streak += sampleVideo(baseUv + vec2(uTexel.x * 18.0, 0.0));
-                    streak += sampleVideo(baseUv - vec2(uTexel.x * 18.0, 0.0));
-                    streak += sampleVideo(baseUv + vec2(uTexel.x * 48.0, 0.0));
-                    streak += sampleVideo(baseUv - vec2(uTexel.x * 48.0, 0.0));
-                    streak += sampleVideo(baseUv + vec2(uTexel.x * 120.0, 0.0));
-                    streak += sampleVideo(baseUv - vec2(uTexel.x * 120.0, 0.0));
-                    streak += sampleVideo(baseUv + vec2(uTexel.x * 260.0, 0.0));
-                    streak += sampleVideo(baseUv - vec2(uTexel.x * 260.0, 0.0));
-                    streak /= 10.0;
-                    float hlStreak = smoothstep(0.55, 1.0, luma(color));
-                    color += streak * hlStreak * uStreaks * 0.015 * vec3(1.0, 0.96, 0.88);
+                    float wSum = 0.0;
+                    float offs[5] = float[5](6.0, 18.0, 48.0, 120.0, 260.0);
+                    for (int i = 0; i < 5; i++) {
+                        float w = exp(-float(i) * (1.7 - soft * 1.3));
+                        float o = offs[i] * lenScale;
+                        streak += sampleVideo(baseUv + vec2(uTexel.x * o, 0.0)) * w;
+                        streak += sampleVideo(baseUv - vec2(uTexel.x * o, 0.0)) * w;
+                        wSum += w * 2.0;
+                    }
+                    streak /= max(wSum, 0.001);
+                    color += streak * hlStreak * (uStreaks / 100.0) * 2.4 * tempTint(uStreakTemp);
                 }
 
                 // Letterbox bars (Fit mode) stay pure black after grading.
@@ -834,11 +841,26 @@ class GradeRenderer(
                 }
 
                 // Film grain (animated per frame, stronger in shadows).
+                // Size scales the noise cells, roughness shapes its contrast.
+                // Value-noise blend (no sine hash) avoids visible patterning;
+                // the seed steps at 24fps so paused previews don't crawl.
                 if (uGrain > 0.5) {
-                    vec2 gUv = vUv * vec2(1920.0, 1080.0) + vec2(fract(uTime * 13.7) * 91.0);
-                    float hash = fract(sin(dot(gUv, vec2(12.9898, 78.233))) * 43758.5453);
+                    float grainScale = mix(2.2, 0.25, uGrainSize / 100.0);
+                    float seed = mod(floor(uTime * 24.0), 240.0);
+                    vec2 cell = floor(vUv * vec2(1920.0, 1080.0) * grainScale);
+                    float h00 = hash12(cell + seed * 17.0);
+                    float h10 = hash12(cell + vec2(1.0, 0.0) + seed * 17.0);
+                    float h01 = hash12(cell + vec2(0.0, 1.0) + seed * 17.0);
+                    float h11 = hash12(cell + vec2(1.0, 1.0) + seed * 17.0);
+                    vec2 f = fract(vUv * vec2(1920.0, 1080.0) * grainScale);
+                    f = f * f * (3.0 - 2.0 * f);
+                    float clumps = mix(mix(h00, h10, f.x), mix(h01, h11, f.x), f.y);
+                    float fine = hash12(floor(vUv * vec2(1920.0, 1080.0)) + seed * 23.0);
+                    float rough = mix(0.6, 2.4, uGrainRoughness / 100.0);
+                    float n = (clumps - 0.5) * 0.75 + (fine - 0.5) * 0.45;
+                    n = sign(n) * pow(clamp(abs(n * 2.0), 0.0, 1.0), rough) * 0.5;
                     float shadowMask = 1.0 - luma(color) * 0.6;
-                    color += (hash - 0.5) * uGrain * 0.0022 * shadowMask;
+                    color += n * uGrain * 0.004 * shadowMask;
                 }
 
                 outColor = vec4(clamp(color, 0.0, 1.0), 1.0);

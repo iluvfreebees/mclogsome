@@ -25,8 +25,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
@@ -40,6 +42,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -268,9 +271,16 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
             texture = f("texture"),
             dehaze = f("dehaze"),
             vignette = f("vignette"),
-            fade = f("fade"),
             grain = f("grain"),
-            glow = f("glow"),
+            grainSize = f("grainSize", 50f),
+            grainRoughness = f("grainRoughness", 50f),
+            bloom = f("bloom"),
+            bloomTemp = f("bloomTemp"),
+            streaks = f("streaks"),
+            streakLength = f("streakLength", 50f),
+            streakSoftness = f("streakSoftness", 50f),
+            streakSharpness = f("streakSharpness", 50f),
+            streakTemp = f("streakTemp"),
             chroma = f("chroma"),
             blurFx = f("blurFx"),
             lutIntensity = f("lutIntensity", 100f)
@@ -365,9 +375,16 @@ private fun saveSession(
     o.put("texture", grade.texture.toDouble())
     o.put("dehaze", grade.dehaze.toDouble())
     o.put("vignette", grade.vignette.toDouble())
-    o.put("fade", grade.fade.toDouble())
     o.put("grain", grade.grain.toDouble())
-    o.put("glow", grade.glow.toDouble())
+    o.put("grainSize", grade.grainSize.toDouble())
+    o.put("grainRoughness", grade.grainRoughness.toDouble())
+    o.put("bloom", grade.bloom.toDouble())
+    o.put("bloomTemp", grade.bloomTemp.toDouble())
+    o.put("streaks", grade.streaks.toDouble())
+    o.put("streakLength", grade.streakLength.toDouble())
+    o.put("streakSoftness", grade.streakSoftness.toDouble())
+    o.put("streakSharpness", grade.streakSharpness.toDouble())
+    o.put("streakTemp", grade.streakTemp.toDouble())
     o.put("chroma", grade.chroma.toDouble())
     o.put("blurFx", grade.blurFx.toDouble())
     o.put("lutIntensity", grade.lutIntensity.toDouble())
@@ -1601,20 +1618,146 @@ private fun DetailPanel(gradeState: MutableState<GradeState>) {
 }
 
 @Composable
-private fun EffectsPanel(gradeState: MutableState<GradeState>) {
-    val grade = gradeState.value
-    SliderRow("Vignette", grade.vignette, -100f..100f) { gradeState.value = grade.copy(vignette = it) }
-    SliderRow("Fade", grade.fade, 0f..100f) { gradeState.value = grade.copy(fade = it) }
-    SliderRow("Grain", grade.grain, 0f..100f) { gradeState.value = grade.copy(grain = it) }
-    SliderRow("Glow", grade.glow, 0f..100f) { gradeState.value = grade.copy(glow = it) }
-    SliderRow("Bloom", grade.bloom, 0f..100f) { gradeState.value = grade.copy(bloom = it) }
-    SliderRow("Light streaks", grade.streaks, 0f..100f) { gradeState.value = grade.copy(streaks = it) }
-    SliderRow("Chromatic aberration", grade.chroma, 0f..100f) { gradeState.value = grade.copy(chroma = it) }
-    SliderRow("Blur", grade.blurFx, 0f..100f) { gradeState.value = grade.copy(blurFx = it) }
+private fun ExpandableEffectRow(
+    title: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    expanded: Boolean,
+    onToggle: () -> Unit,
+    format: (Float) -> String = { val s = "%.0f".format(it); if (it > 0f) "+$s" else s },
+    onValueChange: (Float) -> Unit,
+    content: @Composable () -> Unit
+) {
+    var lastTick by remember { mutableStateOf(0) }
+    val haptic = LocalHapticFeedback.current
+    Column(modifier = Modifier.padding(top = 10.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.weight(1f)
+            )
+            Text(
+                text = format(value),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary
+            )
+            TextButton(
+                onClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onToggle()
+                },
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp)
+            ) {
+                Text(
+                    text = if (expanded) "▾" else "▸",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+        }
+        ThinSlider(
+            value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+            valueRange = valueRange,
+            resetValue = 0f,
+            onValueChange = { raw ->
+                val snapped = if (abs(raw) < 2.5f) 0f else raw
+                if (snapped == 0f && value != 0f) {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                } else if (snapped.toInt() != lastTick) {
+                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                }
+                lastTick = snapped.toInt()
+                onValueChange(snapped)
+            }
+        )
+        AnimatedVisibility(
+            visible = expanded,
+            enter = expandVertically() + fadeIn(),
+            exit = shrinkVertically() + fadeOut()
+        ) {
+            Column(modifier = Modifier.padding(start = 14.dp)) {
+                content()
+            }
+        }
+    }
 }
 
 @Composable
-private fun TempSliderRow(value: Float, onValueChange: (Float) -> Unit) {
+private fun EffectsPanel(gradeState: MutableState<GradeState>) {
+    val grade = gradeState.value
+    var bloomOpen by remember { mutableStateOf(false) }
+    var streaksOpen by remember { mutableStateOf(false) }
+    var grainOpen by remember { mutableStateOf(false) }
+
+    SliderRow("Vignette", grade.vignette, -100f..100f) {
+        gradeState.value = grade.copy(vignette = it)
+    }
+    ExpandableEffectRow(
+        title = "Bloom",
+        value = grade.bloom,
+        valueRange = 0f..100f,
+        expanded = bloomOpen,
+        onToggle = { bloomOpen = !bloomOpen },
+        onValueChange = { gradeState.value = grade.copy(bloom = it) }
+    ) {
+        TempSliderRow(label = "Bloom temperature", value = grade.bloomTemp) {
+            gradeState.value = grade.copy(bloomTemp = it)
+        }
+    }
+    ExpandableEffectRow(
+        title = "Light streaks",
+        value = grade.streaks,
+        valueRange = 0f..100f,
+        expanded = streaksOpen,
+        onToggle = { streaksOpen = !streaksOpen },
+        onValueChange = { gradeState.value = grade.copy(streaks = it) }
+    ) {
+        SliderRow("Length", grade.streakLength, 0f..100f) {
+            gradeState.value = grade.copy(streakLength = it)
+        }
+        SliderRow("Softness", grade.streakSoftness, 0f..100f) {
+            gradeState.value = grade.copy(streakSoftness = it)
+        }
+        SliderRow("Sharpness", grade.streakSharpness, 0f..100f) {
+            gradeState.value = grade.copy(streakSharpness = it)
+        }
+        TempSliderRow(label = "Streak temperature", value = grade.streakTemp) {
+            gradeState.value = grade.copy(streakTemp = it)
+        }
+    }
+    ExpandableEffectRow(
+        title = "Grain",
+        value = grade.grain,
+        valueRange = 0f..100f,
+        expanded = grainOpen,
+        onToggle = { grainOpen = !grainOpen },
+        onValueChange = { gradeState.value = grade.copy(grain = it) }
+    ) {
+        SliderRow("Grain size", grade.grainSize, 0f..100f) {
+            gradeState.value = grade.copy(grainSize = it)
+        }
+        SliderRow("Roughness", grade.grainRoughness, 0f..100f) {
+            gradeState.value = grade.copy(grainRoughness = it)
+        }
+    }
+    SliderRow("Chromatic aberration", grade.chroma, 0f..100f) {
+        gradeState.value = grade.copy(chroma = it)
+    }
+    SliderRow("Blur", grade.blurFx, 0f..100f) {
+        gradeState.value = grade.copy(blurFx = it)
+    }
+}
+
+@Composable
+private fun TempSliderRow(
+    label: String = "Temperature",
+    value: Float,
+    onValueChange: (Float) -> Unit
+) {
     var lastTick by remember { mutableStateOf(0) }
     val haptic = LocalHapticFeedback.current
     Column(modifier = Modifier.padding(top = 10.dp)) {
@@ -1622,7 +1765,7 @@ private fun TempSliderRow(value: Float, onValueChange: (Float) -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
-            Text(text = "Temperature", style = MaterialTheme.typography.bodyMedium)
+            Text(text = label, style = MaterialTheme.typography.bodyMedium)
             val signed = "%.0f".format(value)
             Text(
                 text = if (value > 0f) "+$signed" else signed,
