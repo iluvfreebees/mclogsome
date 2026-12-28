@@ -556,21 +556,21 @@ class GradeRenderer(
 
                 // Detail: texture (fine local contrast), clarity (coarse
                 // local contrast), sharpness (unsharp mask), dehaze.
-                if (uTextureAmt > 0.5 || uSharpness > 0.5) {
+                if (abs(uTextureAmt) > 0.5 || abs(uSharpness) > 0.5) {
                     vec3 nearBlur = (
                         sampleVideo(vUv + vec2(uTexel.x, 0.0)) +
                         sampleVideo(vUv - vec2(uTexel.x, 0.0)) +
                         sampleVideo(vUv + vec2(0.0, uTexel.y)) +
                         sampleVideo(vUv - vec2(0.0, uTexel.y))
                     ) * 0.25;
-                    if (uTextureAmt > 0.5) {
+                    if (abs(uTextureAmt) > 0.5) {
                         color += (color - nearBlur) * uTextureAmt * 0.02;
                     }
-                    if (uSharpness > 0.5) {
+                    if (abs(uSharpness) > 0.5) {
                         color += (color - nearBlur) * uSharpness * 0.02;
                     }
                 }
-                if (uClarity > 0.5) {
+                if (abs(uClarity) > 0.5) {
                     vec3 farBlur = (
                         sampleVideo(vUv + vec2(uTexel.x * 3.0, 0.0)) +
                         sampleVideo(vUv - vec2(uTexel.x * 3.0, 0.0)) +
@@ -579,8 +579,8 @@ class GradeRenderer(
                     ) * 0.25;
                     color += (color - farBlur) * uClarity * 0.012;
                 }
-                if (uDehaze > 0.5) {
-                    float dh = clamp(uDehaze / 100.0, 0.0, 1.0);
+                if (abs(uDehaze) > 0.5) {
+                    float dh = clamp(uDehaze / 100.0, -1.0, 1.0);
                     color = (color - 0.45) * (1.0 + dh * 0.6) + 0.45;
                     float ld = luma(color);
                     color = mix(vec3(ld), color, 1.0 + dh * 0.35);
@@ -606,9 +606,9 @@ class GradeRenderer(
                     color = mix(color, vec3(l3), f * 0.35);
                     color += vec3(0.06 * f) * (1.0 - l3);
                 }
-                if (uVignette > 0.5) {
+                if (abs(uVignette) > 0.5) {
                     float d = distance(vUv, vec2(0.5));
-                    float vig = clamp(uVignette / 100.0, 0.0, 1.0);
+                    float vig = clamp(uVignette / 100.0, -1.0, 1.0);
                     float factor = 1.0 - vig * smoothstep(0.45, 0.95, d * 1.4) * 0.85;
                     color *= factor;
                 }

@@ -796,16 +796,16 @@ private fun DetailPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
     SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
     SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
-    SliderRow("Sharpness", grade.sharpness, 0f..100f) { gradeState.value = grade.copy(sharpness = it) }
-    SliderRow("Clarity", grade.clarity, 0f..100f) { gradeState.value = grade.copy(clarity = it) }
-    SliderRow("Texture", grade.texture, 0f..100f) { gradeState.value = grade.copy(texture = it) }
-    SliderRow("Dehaze", grade.dehaze, 0f..100f) { gradeState.value = grade.copy(dehaze = it) }
+    SliderRow("Sharpness", grade.sharpness, -100f..100f) { gradeState.value = grade.copy(sharpness = it) }
+    SliderRow("Clarity", grade.clarity, -100f..100f) { gradeState.value = grade.copy(clarity = it) }
+    SliderRow("Texture", grade.texture, -100f..100f) { gradeState.value = grade.copy(texture = it) }
+    SliderRow("Dehaze", grade.dehaze, -100f..100f) { gradeState.value = grade.copy(dehaze = it) }
 }
 
 @Composable
 private fun EffectsPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
-    SliderRow("Vignette", grade.vignette, 0f..100f) { gradeState.value = grade.copy(vignette = it) }
+    SliderRow("Vignette", grade.vignette, -100f..100f) { gradeState.value = grade.copy(vignette = it) }
     SliderRow("Fade", grade.fade, 0f..100f) { gradeState.value = grade.copy(fade = it) }
     SliderRow("Grain", grade.grain, 0f..100f) { gradeState.value = grade.copy(grain = it) }
     SliderRow("Glow", grade.glow, 0f..100f) { gradeState.value = grade.copy(glow = it) }
