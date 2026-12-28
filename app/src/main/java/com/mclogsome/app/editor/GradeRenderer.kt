@@ -827,27 +827,35 @@ class GradeRenderer(
                     }
                 }
                 if (abs(uClarity) > 0.5) {
-                    vec3 wideBlur = color;
-                    float wr[3] = float[3](6.0, 18.0, 48.0);
+                    // Local contrast in the luma domain only: scale RGB by
+                    // adjusted/original luminance so hue and saturation are
+                    // preserved. Negative pulls luma toward the wide local
+                    // average (softens edges) instead of blending colours
+                    // toward grey.
+                    float lumC = luma(color);
+                    float blurLum = lumC;
+                    float wr[4] = float[4](8.0, 24.0, 64.0, 140.0);
                     float wsum2 = 1.0;
-                    for (int i = 0; i < 3; i++) {
+                    for (int i = 0; i < 4; i++) {
                         float r = wr[i];
-                        wideBlur += sampleVideo(baseUv + vec2(uTexel.x * r, 0.0));
-                        wideBlur += sampleVideo(baseUv - vec2(uTexel.x * r, 0.0));
-                        wideBlur += sampleVideo(baseUv + vec2(0.0, uTexel.y * r));
-                        wideBlur += sampleVideo(baseUv - vec2(0.0, uTexel.y * r));
+                        blurLum += luma(sampleVideo(baseUv + vec2(uTexel.x * r, 0.0)));
+                        blurLum += luma(sampleVideo(baseUv - vec2(uTexel.x * r, 0.0)));
+                        blurLum += luma(sampleVideo(baseUv + vec2(0.0, uTexel.y * r)));
+                        blurLum += luma(sampleVideo(baseUv - vec2(0.0, uTexel.y * r)));
                         wsum2 += 4.0;
                     }
-                    wideBlur /= wsum2;
-                    float midMask = clamp(1.0 - abs(luma(color) - 0.5) * 2.0, 0.0, 1.0);
+                    blurLum /= wsum2;
+                    float midMask = clamp(1.0 - abs(lumC - 0.5) * 2.0, 0.0, 1.0);
                     float amt = uClarity / 100.0;
+                    float newLum;
                     if (amt > 0.0) {
-                        color += (color - wideBlur) * amt * 0.9 * (0.25 + 0.75 * midMask);
-                        float lc = luma(color);
-                        color = mix(vec3(lc), color, 1.0 + amt * 0.25 * midMask);
+                        newLum = lumC + (lumC - blurLum) * amt * 1.4 * (0.25 + 0.75 * midMask);
                     } else {
-                        color = mix(color, wideBlur, clamp(-amt, 0.0, 1.0) * 0.75 * (0.25 + 0.75 * midMask));
+                        newLum = mix(lumC, blurLum, clamp(-amt, 0.0, 1.0) * 0.85 * (0.25 + 0.75 * midMask));
                     }
+                    color *= (lumC > 0.001) ? (max(newLum, 0.0) / lumC) : 1.0;
+                    // No saturation change: RawTherapee/G'MIC clarity edits
+                    // the Lab L channel only and leaves chroma untouched.
                 }
                 if (abs(uDehaze) > 0.5) {
                     float dh = clamp(uDehaze / 100.0, -1.0, 1.0);
