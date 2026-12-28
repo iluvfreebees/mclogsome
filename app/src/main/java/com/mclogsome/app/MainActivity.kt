@@ -6,6 +6,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -169,6 +170,19 @@ private fun formatDuration(ms: Long): String {
         "%d:%02d:%02d".format(hours, minutes, seconds)
     } else {
         "%d:%02d".format(minutes, seconds)
+    }
+}
+
+private fun loadRotation(context: Context, uri: Uri): Int {
+    val retriever = MediaMetadataRetriever()
+    return try {
+        retriever.setDataSource(context, uri)
+        retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+            ?.toIntOrNull() ?: 0
+    } catch (e: Exception) {
+        0
+    } finally {
+        retriever.release()
     }
 }
 
@@ -396,10 +410,20 @@ private fun EditorScreen(target: EditorTarget, onBack: () -> Unit) {
         onDispose { player.release() }
     }
 
-    val ratio = if (target.width > 0 && target.height > 0) {
+    // MotionCam open-gate clips are stored landscape with a 90/270 display
+    // rotation (phone held portrait), so the canvas ratio must swap axes.
+    val rotation by produceState(initialValue = 0, target.uri) {
+        value = withContext(Dispatchers.IO) { loadRotation(context, target.uri) }
+    }
+    val storedRatio = if (target.width > 0 && target.height > 0) {
         target.width.toFloat() / target.height.toFloat()
     } else {
         4f / 3f
+    }
+    val ratio = if (rotation == 90 || rotation == 270) {
+        1f / storedRatio
+    } else {
+        storedRatio
     }
 
     Scaffold(
