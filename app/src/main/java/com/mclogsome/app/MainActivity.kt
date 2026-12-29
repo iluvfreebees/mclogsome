@@ -57,6 +57,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
@@ -1532,21 +1533,60 @@ private fun LutGrid(
 ) {
     // Horizontal scroller: swipe sideways to browse. Lazy so thumbnail
     // LUT parses only run for visible items; composing every file in a
-    // folder at once OOMs on large (65^3) LUT packs.
-    LazyRow(
-        modifier = modifier.padding(top = 12.dp),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 8.dp)
-    ) {
-        lazyRowItems(files, key = { it.uri.toString() }) { file ->
-            LutThumbItem(
-                file = file,
-                frameBitmap = frameBitmap,
-                isFavorite = file.uri.toString() in favorites,
-                selected = file.uri.toString() == selectedUri?.toString(),
-                onToggleFavorite = { onToggleFavorite(file.uri) },
-                onApply = { onApply(file.uri, file.name) },
-                modifier = Modifier.size(88.dp)
+    // folder at once OOMs on large (65^3) LUT packs. Edge fades appear
+    // only where more LUTs exist in that direction.
+    Box(modifier = modifier) {
+        val listState = rememberLazyListState()
+        LazyRow(
+            state = listState,
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(top = 12.dp),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            contentPadding = androidx.compose.foundation.layout.PaddingValues(end = 8.dp)
+        ) {
+            lazyRowItems(files, key = { it.uri.toString() }) { file ->
+                LutThumbItem(
+                    file = file,
+                    frameBitmap = frameBitmap,
+                    isFavorite = file.uri.toString() in favorites,
+                    selected = file.uri.toString() == selectedUri?.toString(),
+                    onToggleFavorite = { onToggleFavorite(file.uri) },
+                    onApply = { onApply(file.uri, file.name) },
+                    modifier = Modifier.size(88.dp)
+                )
+            }
+        }
+        if (listState.canScrollBackward) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterStart)
+                    .width(36.dp)
+                    .fillMaxHeight()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                MaterialTheme.colorScheme.surface,
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+        }
+        if (listState.canScrollForward) {
+            Box(
+                Modifier
+                    .align(Alignment.CenterEnd)
+                    .width(36.dp)
+                    .fillMaxHeight()
+                    .background(
+                        Brush.horizontalGradient(
+                            listOf(
+                                Color.Transparent,
+                                MaterialTheme.colorScheme.surface
+                            )
+                        )
+                    )
             )
         }
     }
@@ -1666,7 +1706,9 @@ private fun LightPanel(gradeState: MutableState<GradeState>) {
 @Composable
 private fun ColorPanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
-    TempSliderRow(value = grade.temperature) { gradeState.value = grade.copy(temperature = it) }
+    TempSliderRow(showKelvin = true, value = grade.temperature) {
+        gradeState.value = grade.copy(temperature = it)
+    }
     TempSliderRow(
         label = "Tint",
         colors = listOf(Color(0xFF4CAF50), Color.White, Color(0xFFE04090)),
@@ -1831,6 +1873,7 @@ private fun TempSliderRow(
         Color(0xFFFFD9A0),
         Color(0xFFF2994A)
     ),
+    showKelvin: Boolean = false,
     value: Float,
     onValueChange: (Float) -> Unit
 ) {
@@ -1842,9 +1885,14 @@ private fun TempSliderRow(
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
             Text(text = label, style = MaterialTheme.typography.bodyMedium)
-            val kelvin = (5500f + value * 35f).toInt().coerceIn(2000, 9000)
+            val valueText = if (showKelvin) {
+                "${(5500f + value * 35f).toInt().coerceIn(2000, 9000)}K"
+            } else {
+                val signed = "%.0f".format(value)
+                if (value > 0f) "+$signed" else signed
+            }
             Text(
-                text = "${kelvin}K",
+                text = valueText,
                 style = MaterialTheme.typography.labelMedium,
                 color = MaterialTheme.colorScheme.primary
             )
@@ -2874,6 +2922,7 @@ private fun EditorScreen(
                 )
             }
 
+            val tabsScroll = rememberScrollState()
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2883,7 +2932,7 @@ private fun EditorScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(top = 4.dp)
-                    .horizontalScroll(rememberScrollState())
+                    .horizontalScroll(tabsScroll)
             ) {
                 ToolTabs.forEach { tab ->
                     ToolTabButton(
@@ -2901,35 +2950,39 @@ private fun EditorScreen(
                     )
                 }
             }
-            // Edge fades hint that more tabs are off-screen.
-            Box(
-                Modifier
-                    .align(Alignment.CenterStart)
-                    .width(36.dp)
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(
-                                MaterialTheme.colorScheme.background,
-                                Color.Transparent
+            // Edge fades only where more tabs exist in that direction.
+            if (tabsScroll.canScrollBackward) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterStart)
+                        .width(36.dp)
+                        .fillMaxHeight()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.background,
+                                    Color.Transparent
+                                )
                             )
                         )
-                    )
-            )
-            Box(
-                Modifier
-                    .align(Alignment.CenterEnd)
-                    .width(36.dp)
-                    .fillMaxHeight()
-                    .background(
-                        Brush.horizontalGradient(
-                            listOf(
-                                Color.Transparent,
-                                MaterialTheme.colorScheme.background
+                )
+            }
+            if (tabsScroll.canScrollForward) {
+                Box(
+                    Modifier
+                        .align(Alignment.CenterEnd)
+                        .width(36.dp)
+                        .fillMaxHeight()
+                        .background(
+                            Brush.horizontalGradient(
+                                listOf(
+                                    Color.Transparent,
+                                    MaterialTheme.colorScheme.background
+                                )
                             )
                         )
-                    )
-            )
+                )
+            }
             }
 
             AnimatedVisibility(
