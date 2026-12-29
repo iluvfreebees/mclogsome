@@ -22,15 +22,21 @@ import androidx.media3.effect.OverlayEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.EditedMediaItemSequence
 import androidx.media3.transformer.Effects
 import androidx.media3.transformer.ExportException
 import androidx.media3.transformer.ExportResult
 import androidx.media3.transformer.ProgressHolder
 import androidx.media3.transformer.Transformer
 import androidx.media3.transformer.VideoEncoderSettings
+import com.mclogsome.app.editor.ColorGradeState
+import com.mclogsome.app.editor.CropState
 import com.mclogsome.app.editor.GradeExportEffect
 import com.mclogsome.app.editor.GradeExportSnapshot
+import com.mclogsome.app.editor.GradeState
+import com.mclogsome.app.editor.HslAdjustments
 import com.mclogsome.app.editor.buildCurveTextureBytes
+import com.mclogsome.app.editor.defaultCurves
 import com.mclogsome.app.editor.parseCubeLutDetailed
 import java.io.File
 import java.util.UUID
@@ -66,7 +72,9 @@ class ExportJobState(
     val overlayText: String,
     val overlaySize: Float,
     val overlayPosition: Int,
-    val createdAt: Long
+    val createdAt: Long,
+    val kind: String = "single",
+    val clipsJson: String = ""
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
     var progress by mutableStateOf(0)
@@ -212,6 +220,53 @@ internal fun saveManualQueueEnabled(context: Context, enabled: Boolean) {
     appPrefs(context).edit().putBoolean("manual_queue", enabled).apply()
 }
 
+internal data class TimelineClip(
+    val uri: String,
+    val name: String,
+    val width: Int,
+    val height: Int
+)
+
+internal fun clipsToJson(clips: List<TimelineClip>): String {
+    val arr = JSONArray()
+    clips.forEach { clip ->
+        val o = JSONObject()
+        o.put("uri", clip.uri)
+        o.put("name", clip.name)
+        o.put("width", clip.width)
+        o.put("height", clip.height)
+        arr.put(o)
+    }
+    return arr.toString()
+}
+
+internal fun parseTimelineClips(json: String): List<TimelineClip> {
+    if (json.isBlank()) return emptyList()
+    return try {
+        val arr = JSONArray(json)
+        (0 until arr.length()).map { i ->
+            val o = arr.getJSONObject(i)
+            TimelineClip(
+                uri = o.optString("uri"),
+                name = o.optString("name", "Video"),
+                width = o.optInt("width", 0),
+                height = o.optInt("height", 0)
+            )
+        }.filter { it.uri.isNotBlank() }
+    } catch (e: Exception) {
+        emptyList()
+    }
+}
+
+internal fun loadTimelineClips(context: Context): List<TimelineClip> =
+    parseTimelineClips(appPrefs(context).getString("timeline_clips_v1", "") ?: "")
+
+internal fun saveTimelineClips(context: Context, clips: List<TimelineClip>) {
+    appPrefs(context).edit()
+        .putString("timeline_clips_v1", clipsToJson(clips))
+        .apply()
+}
+
 internal fun resolutionShortEdgeCap(label: String): Int? = when (label) {
     "1440p" -> 1440
     "1080p" -> 1080
@@ -350,6 +405,45 @@ object ExportEngine {
         return job
     }
 
+    internal fun enqueueTimeline(
+        context: Context,
+        clips: List<TimelineClip>,
+        codec: String,
+        quality: String,
+        bitrate: Int
+    ): ExportJobState {
+        init(context)
+        val job = ExportJobState(
+            id = UUID.randomUUID().toString(),
+            videoUri = clips.first().uri,
+            videoName = "Timeline (${clips.size} clips)",
+            outputName = "McLogsome_Timeline.mp4",
+            codec = codec,
+            outputProfile = "BT.709 SDR",
+            quality = quality,
+            resolution = "Source",
+            frameRateLabel = "Source",
+            includeAudio = true,
+            bitrate = bitrate,
+            trimStartMs = 0L,
+            trimEndMs = 0L,
+            speed = 1f,
+            overlayText = "",
+            overlaySize = 1.4f,
+            overlayPosition = 1,
+            createdAt = System.currentTimeMillis(),
+            kind = "timeline",
+            clipsJson = clipsToJson(clips)
+        )
+        jobs.add(0, job)
+        persist(context.applicationContext)
+        AppLog.add("timeline export queued: ${clips.size} clips ($codec, $quality)")
+        if (!manualQueueEnabled(context)) {
+            processQueue()
+        }
+        return job
+    }
+
     fun hasQueued(): Boolean = jobs.any { it.status == ExportStatus.QUEUED }
 
     fun processQueue() {
@@ -403,49 +497,53 @@ object ExportEngine {
         job.errorMessage = null
         val temp = File(File(context.cacheDir, "exports").apply { mkdirs() }, job.id + ".mp4")
         try {
-            val snapshot = snapshots[job.id]
-                ?: buildSnapshotFromSession(context, job)
-                ?: throw IllegalStateException("No saved grade found for this video.")
-            val probe = probeVideo(context, Uri.parse(job.videoUri))
-            val bitrate = if (job.bitrate > 0) {
-                job.bitrate
+            val dest: String
+            if (job.kind == "timeline") {
+                dest = renderTimelineJob(job, temp)
             } else {
-                estimateBitrate(probe, job.codec, job.quality, job.resolution)
-            }
-            val outFps = job.frameRateLabel.toIntOrNull()?.toFloat() ?: probe.fps
-            val clipDurationMs = (if (job.trimEndMs > 0) job.trimEndMs else probe.durationMs) -
-                job.trimStartMs
-            val totalFrames = ((clipDurationMs.coerceAtLeast(0) / 1000f) *
-                outFps / job.speed.coerceIn(0.25f, 2f)).toInt()
-            job.framesTotal = totalFrames
-            job.framesDone = 0
-            job.renderFps = 0f
-            val renderStartMs = System.currentTimeMillis()
-            job.startedAtMs = renderStartMs
-            val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
-            val ok = exportVideo(
-                context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
-                job.frameRateLabel.toIntOrNull(), !job.includeAudio,
-                job.trimStartMs, job.trimEndMs, job.speed,
-                job.overlayText, job.overlaySize, job.overlayPosition
-            ) { p ->
-                job.progress = p
-                if (totalFrames > 0) {
-                    job.framesDone = (totalFrames * p / 100).coerceIn(0, totalFrames)
-                    val elapsedSec = (System.currentTimeMillis() - renderStartMs) / 1000f
-                    if (elapsedSec > 0.5f) {
-                        job.renderFps = job.framesDone / elapsedSec
+                val snapshot = snapshots[job.id]
+                    ?: buildSnapshotFromSession(context, job)
+                    ?: throw IllegalStateException("No saved grade found for this video.")
+                val probe = probeVideo(context, Uri.parse(job.videoUri))
+                val bitrate = if (job.bitrate > 0) {
+                    job.bitrate
+                } else {
+                    estimateBitrate(probe, job.codec, job.quality, job.resolution)
+                }
+                val outFps = job.frameRateLabel.toIntOrNull()?.toFloat() ?: probe.fps
+                val clipDurationMs = (if (job.trimEndMs > 0) job.trimEndMs else probe.durationMs) -
+                    job.trimStartMs
+                val totalFrames = ((clipDurationMs.coerceAtLeast(0) / 1000f) *
+                    outFps / job.speed.coerceIn(0.25f, 2f)).toInt()
+                job.framesTotal = totalFrames
+                job.framesDone = 0
+                job.renderFps = 0f
+                val renderStartMs = System.currentTimeMillis()
+                job.startedAtMs = renderStartMs
+                val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+                val ok = exportVideo(
+                    context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
+                    job.frameRateLabel.toIntOrNull(), !job.includeAudio,
+                    job.trimStartMs, job.trimEndMs, job.speed,
+                    job.overlayText, job.overlaySize, job.overlayPosition
+                ) { p ->
+                    job.progress = p
+                    if (totalFrames > 0) {
+                        job.framesDone = (totalFrames * p / 100).coerceIn(0, totalFrames)
+                        val elapsedSec = (System.currentTimeMillis() - renderStartMs) / 1000f
+                        if (elapsedSec > 0.5f) {
+                            job.renderFps = job.framesDone / elapsedSec
+                        }
                     }
                 }
-            }
-            if (!ok) throw IllegalStateException("Encoder reported an error.")
-            val dest = withContext(Dispatchers.IO) {
-                copyToDestination(context, temp, job.outputName, loadExportFolderUri(context))
+                if (!ok) throw IllegalStateException("Encoder reported an error.")
+                dest = withContext(Dispatchers.IO) {
+                    copyToDestination(context, temp, job.outputName, loadExportFolderUri(context))
+                }
             }
             job.destUri = dest
             job.progress = 100
             job.status = ExportStatus.DONE
-            AppLog.add("export done: ${job.outputName}")
         } catch (e: CancellationException) {
             job.status = ExportStatus.CANCELLED
             AppLog.add("export cancelled: ${job.outputName}")
@@ -470,12 +568,12 @@ object ExportEngine {
         }
     }
 
-    private suspend fun buildSnapshotFromSession(
+    private suspend fun snapshotFromSession(
         context: Context,
-        job: ExportJobState
-    ): GradeExportSnapshot? {
-        val session = loadSession(context, job.videoUri) ?: return null
-        val lutData = session.lutUri?.let { uriString ->
+        session: EditSession?,
+        resolutionLabel: String
+    ): GradeExportSnapshot {
+        val lutData = session?.lutUri?.let { uriString ->
             withContext(Dispatchers.IO) {
                 try {
                     context.contentResolver.openInputStream(Uri.parse(uriString))
@@ -485,7 +583,7 @@ object ExportEngine {
                 }
             }
         }
-        val techLutData = session.techLutUri?.let { uriString ->
+        val techLutData = session?.techLutUri?.let { uriString ->
             withContext(Dispatchers.IO) {
                 try {
                     context.contentResolver.openInputStream(Uri.parse(uriString))
@@ -495,29 +593,140 @@ object ExportEngine {
                 }
             }
         }
-        val cg = session.colorGrade
+        val cg = session?.colorGrade ?: ColorGradeState()
+        val crop = session?.crop ?: CropState()
+        val hsl = session?.hsl ?: HslAdjustments()
         return GradeExportSnapshot(
-            uniforms = session.grade.toUniforms(),
-            curveBytes = buildCurveTextureBytes(session.curves),
+            uniforms = (session?.grade ?: GradeState()).toUniforms(),
+            curveBytes = buildCurveTextureBytes(session?.curves ?: defaultCurves()),
             lutData = lutData,
             techLutData = techLutData,
-            techIntensity = (session.techIntensity / 100f).coerceIn(0f, 1f),
+            techIntensity = ((session?.techIntensity ?: 100f) / 100f).coerceIn(0f, 1f),
             tintShadow = tintOf(cg.shadows),
             tintMid = tintOf(cg.midtones),
             tintHigh = tintOf(cg.highlights),
             gradeLumShadow = cg.shadows.luminance,
             gradeLumMid = cg.midtones.luminance,
             gradeLumHigh = cg.highlights.luminance,
-            hslHue = session.hsl.hue.toFloatArray(),
-            hslSat = session.hsl.saturation.toFloatArray(),
-            hslLum = session.hsl.luminance.toFloatArray(),
-            cropZoom = session.crop.zoom,
-            cropPanX = session.crop.panX / 100f,
-            cropPanY = session.crop.panY / 100f,
-            cropFit = if (session.crop.fit) 1f else 0f,
-            outputAspect = session.crop.aspect,
-            shortEdgeCap = resolutionShortEdgeCap(job.resolution)
+            hslHue = hsl.hue.toFloatArray(),
+            hslSat = hsl.saturation.toFloatArray(),
+            hslLum = hsl.luminance.toFloatArray(),
+            cropZoom = crop.zoom,
+            cropPanX = crop.panX / 100f,
+            cropPanY = crop.panY / 100f,
+            cropFit = if (crop.fit) 1f else 0f,
+            outputAspect = crop.aspect,
+            shortEdgeCap = resolutionShortEdgeCap(resolutionLabel)
         )
+    }
+
+    private suspend fun buildSnapshotFromSession(
+        context: Context,
+        job: ExportJobState
+    ): GradeExportSnapshot? {
+        val session = loadSession(context, job.videoUri) ?: return null
+        return snapshotFromSession(context, session, job.resolution)
+    }
+
+    private fun buildEffects(
+        snapshot: GradeExportSnapshot,
+        overlayText: String,
+        overlaySize: Float,
+        overlayPosition: Int,
+        speed: Float
+    ): Effects {
+        val videoEffects = mutableListOf<androidx.media3.common.Effect>(
+            GradeExportEffect(snapshot)
+        )
+        if (overlayText.isNotBlank()) {
+            videoEffects.add(
+                OverlayEffect(
+                    listOf(TextCanvasOverlay(overlayText, overlaySize, overlayPosition))
+                )
+            )
+        }
+        return if (speed < 0.99f || speed > 1.01f) {
+            val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
+                override fun getSpeed(presentationTimeUs: Long): Float = speed
+                override fun getNextSpeedChangeTimeUs(
+                    presentationTimeUs: Long
+                ): Long = Long.MAX_VALUE / 4
+            }
+            val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
+            Effects(
+                listOf(speedPair.first),
+                videoEffects + speedPair.second
+            )
+        } else {
+            Effects(emptyList(), videoEffects)
+        }
+    }
+
+    private suspend fun renderTimelineJob(job: ExportJobState, temp: File): String {
+        val context = appContext ?: throw IllegalStateException("Export engine not ready.")
+        val clips = parseTimelineClips(job.clipsJson)
+        if (clips.isEmpty()) throw IllegalStateException("Timeline is empty.")
+        val items = clips.map { clip ->
+            val session = loadSession(context, clip.uri)
+            val snapshot = snapshotFromSession(context, session, "Source")
+            val mediaBuilder = MediaItem.Builder().setUri(Uri.parse(clip.uri))
+            val trimStart = session?.trimStartMs ?: 0L
+            val trimEnd = session?.trimEndMs ?: 0L
+            if (trimStart > 0 || trimEnd > 0) {
+                val clipBuilder = MediaItem.ClippingConfiguration.Builder()
+                if (trimStart > 0) clipBuilder.setStartPositionUs(trimStart * 1000L)
+                if (trimEnd > 0) clipBuilder.setEndPositionUs(trimEnd * 1000L)
+                mediaBuilder.setClippingConfiguration(clipBuilder.build())
+            }
+            val item = EditedMediaItem.Builder(mediaBuilder.build())
+                .setEffects(
+                    buildEffects(
+                        snapshot,
+                        session?.overlayText ?: "",
+                        session?.overlaySize ?: 1.4f,
+                        session?.overlayPosition ?: 1,
+                        session?.speed ?: 1f
+                    )
+                )
+                .build()
+            item
+        }
+        val composition = Composition.Builder(EditedMediaItemSequence(items)).build()
+        var totalFrames = 0
+        var bitrate = job.bitrate
+        var firstProbe: VideoProbe? = null
+        for (clip in clips) {
+            val probe = probeVideo(context, Uri.parse(clip.uri))
+            if (firstProbe == null) firstProbe = probe
+            val session = loadSession(context, clip.uri)
+            val trimEnd = session?.trimEndMs ?: 0L
+            val trimStart = session?.trimStartMs ?: 0L
+            val clipDurMs = ((if (trimEnd > 0) trimEnd else probe.durationMs) -
+                trimStart).coerceAtLeast(0)
+            val clipSpeed = (session?.speed ?: 1f).coerceIn(0.25f, 2f)
+            totalFrames += ((clipDurMs / 1000f) * probe.fps / clipSpeed).toInt()
+        }
+        if (bitrate <= 0 && firstProbe != null) {
+            bitrate = estimateBitrate(firstProbe, job.codec, job.quality, "Source")
+        }
+        job.framesTotal = totalFrames
+        job.framesDone = 0
+        job.renderFps = 0f
+        val renderStartMs = System.currentTimeMillis()
+        job.startedAtMs = renderStartMs
+        val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+        val ok = runTransformerExport(context, mime, bitrate, { p ->
+            job.progress = p
+            if (totalFrames > 0) {
+                job.framesDone = (totalFrames * p / 100).coerceIn(0, totalFrames)
+                val elapsedSec = (System.currentTimeMillis() - renderStartMs) / 1000f
+                if (elapsedSec > 0.5f) job.renderFps = job.framesDone / elapsedSec
+            }
+        }) { it.start(composition, temp.absolutePath) }
+        if (!ok) throw IllegalStateException("Timeline encoder reported an error.")
+        return withContext(Dispatchers.IO) {
+            copyToDestination(context, temp, job.outputName, loadExportFolderUri(context))
+        }
     }
 
     private suspend fun exportVideo(
@@ -550,31 +759,9 @@ object ExportEngine {
             mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
         }
         val mediaItem = mediaItemBuilder.build()
-        val videoEffects = mutableListOf<androidx.media3.common.Effect>(
-            GradeExportEffect(snapshot)
+        val effects = buildEffects(
+            snapshot, overlayText, overlaySize, overlayPosition, speed
         )
-        if (overlayText.isNotBlank()) {
-            videoEffects.add(
-                OverlayEffect(
-                    listOf(TextCanvasOverlay(overlayText, overlaySize, overlayPosition))
-                )
-            )
-        }
-        val effects = if (speed < 0.99f || speed > 1.01f) {
-            val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
-                override fun getSpeed(presentationTimeUs: Long): Float = speed
-                override fun getNextSpeedChangeTimeUs(
-                    presentationTimeUs: Long
-                ): Long = Long.MAX_VALUE / 4
-            }
-            val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
-            Effects(
-                listOf(speedPair.first),
-                videoEffects + speedPair.second
-            )
-        } else {
-            Effects(emptyList(), videoEffects)
-        }
         val itemBuilder = EditedMediaItem.Builder(mediaItem)
             .setEffects(effects)
             .setRemoveAudio(removeAudio)
@@ -582,64 +769,74 @@ object ExportEngine {
             itemBuilder.setFrameRate(frameRate)
         }
         val item = itemBuilder.build()
-        return suspendCancellableCoroutine { cont ->
-            val handler = android.os.Handler(android.os.Looper.getMainLooper())
-            val encoderFactory = DefaultEncoderFactory.Builder(context)
-                .setRequestedVideoEncoderSettings(
-                    VideoEncoderSettings.Builder()
-                        .setBitrate(bitrate)
-                        .setBitrateMode(
-                            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-                        )
-                        .setiFrameIntervalSeconds(1f)
-                        .build()
-                )
-                .build()
-            val transformer = Transformer.Builder(context)
-                .setVideoMimeType(videoMime)
-                .setEncoderFactory(encoderFactory)
-                .addListener(object : Transformer.Listener {
-                    override fun onCompleted(composition: Composition, result: ExportResult) {
-                        if (cont.isActive) cont.resume(true)
-                    }
-
-                    override fun onError(
-                        composition: Composition,
-                        result: ExportResult,
-                        exception: ExportException
-                    ) {
-                        Log.e("McLogsome", "export failed", exception)
-                        AppLog.add(
-                            "export failed: ${exception.errorCodeName}: ${exception.message}"
-                        )
-                        if (cont.isActive) cont.resume(false)
-                    }
-                })
-                .build()
-            val holder = ProgressHolder()
-            val poller = object : Runnable {
-                override fun run() {
-                    if (!cont.isActive) return
-                    try {
-                        transformer.getProgress(holder)
-                        onProgress(holder.progress.toInt().coerceIn(0, 100))
-                    } catch (e: Exception) {
-                        // Progress is best-effort only.
-                    }
-                    handler.postDelayed(this, 300)
-                }
-            }
-            cont.invokeOnCancellation {
-                handler.removeCallbacks(poller)
-                try {
-                    transformer.cancel()
-                } catch (e: Exception) {
-                    // Already finished.
-                }
-            }
-            handler.post(poller)
-            transformer.start(item, output.absolutePath)
+        return runTransformerExport(context, videoMime, bitrate, onProgress) {
+            it.start(item, output.absolutePath)
         }
+    }
+
+    private suspend fun runTransformerExport(
+        context: Context,
+        videoMime: String,
+        bitrate: Int,
+        onProgress: (Int) -> Unit,
+        starter: (Transformer) -> Unit
+    ): Boolean = suspendCancellableCoroutine { cont ->
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val encoderFactory = DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(
+                VideoEncoderSettings.Builder()
+                    .setBitrate(bitrate)
+                    .setBitrateMode(
+                        android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    )
+                    .setiFrameIntervalSeconds(1f)
+                    .build()
+            )
+            .build()
+        val transformer = Transformer.Builder(context)
+            .setVideoMimeType(videoMime)
+            .setEncoderFactory(encoderFactory)
+            .addListener(object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, result: ExportResult) {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onError(
+                    composition: Composition,
+                    result: ExportResult,
+                    exception: ExportException
+                ) {
+                    Log.e("McLogsome", "export failed", exception)
+                    AppLog.add(
+                        "export failed: ${exception.errorCodeName}: ${exception.message}"
+                    )
+                    if (cont.isActive) cont.resume(false)
+                }
+            })
+            .build()
+        val holder = ProgressHolder()
+        val poller = object : Runnable {
+            override fun run() {
+                if (!cont.isActive) return
+                try {
+                    transformer.getProgress(holder)
+                    onProgress(holder.progress.toInt().coerceIn(0, 100))
+                } catch (e: Exception) {
+                    // Progress is best-effort only.
+                }
+                handler.postDelayed(this, 300)
+            }
+        }
+        cont.invokeOnCancellation {
+            handler.removeCallbacks(poller)
+            try {
+                transformer.cancel()
+            } catch (e: Exception) {
+                // Already finished.
+            }
+        }
+        handler.post(poller)
+        starter(transformer)
     }
 
     private fun copyToDestination(
@@ -715,6 +912,8 @@ object ExportEngine {
             o.put("overlayText", job.overlayText)
             o.put("overlaySize", job.overlaySize.toDouble())
             o.put("overlayPosition", job.overlayPosition)
+            o.put("kind", job.kind)
+            o.put("clipsJson", job.clipsJson)
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -754,7 +953,9 @@ object ExportEngine {
                     overlaySize = o.optDouble("overlaySize", 1.4).toFloat()
                         .coerceIn(0.6f, 2.5f),
                     overlayPosition = o.optInt("overlayPosition", 1).coerceIn(0, 2),
-                    createdAt = o.optLong("createdAt", 0L)
+                    createdAt = o.optLong("createdAt", 0L),
+                    kind = o.optString("kind", "single"),
+                    clipsJson = o.optString("clipsJson", "")
                 ).apply {
                     status = runCatching {
                         ExportStatus.valueOf(o.optString("status", "QUEUED"))

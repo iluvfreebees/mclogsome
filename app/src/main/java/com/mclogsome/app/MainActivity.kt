@@ -114,6 +114,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
@@ -1097,6 +1098,7 @@ private fun LibraryScreen(
     onImport: () -> Unit,
     onOpenSettings: () -> Unit,
     onOpenExportJobs: () -> Unit,
+    onOpenTimeline: () -> Unit,
     onOpen: (EditorTarget) -> Unit
 ) {
     var homeInfo by remember { mutableStateOf<String?>(null) }
@@ -1197,7 +1199,7 @@ private fun LibraryScreen(
                 ) {
                     HomeEntryCards(
                         videoCount = videos.size,
-                        onTimeline = { homeInfo = "Timeline" },
+                        onTimeline = onOpenTimeline,
                         onExportJobs = onOpenExportJobs
                     )
                     Box(
@@ -1219,7 +1221,7 @@ private fun LibraryScreen(
                 ) {
                     HomeEntryCards(
                         videoCount = videos.size,
-                        onTimeline = { homeInfo = "Timeline" },
+                        onTimeline = onOpenTimeline,
                         onExportJobs = onOpenExportJobs
                     )
                     Box(
@@ -1248,7 +1250,7 @@ private fun LibraryScreen(
                     item(key = "home-cards") {
                         HomeEntryCards(
                             videoCount = videos.size,
-                            onTimeline = { homeInfo = "Timeline" },
+                            onTimeline = onOpenTimeline,
                             onExportJobs = onOpenExportJobs
                         )
                     }
@@ -5279,6 +5281,426 @@ private fun SettingsScreen(onBack: () -> Unit) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun TimelineScreen(
+    videos: List<VideoItem>,
+    onBack: () -> Unit,
+    onOpenEditor: (EditorTarget) -> Unit,
+    onOpenExportJobs: () -> Unit
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val clips = remember {
+        mutableStateListOf<TimelineClip>().apply {
+            addAll(loadTimelineClips(context))
+        }
+    }
+    fun persistClips() {
+        saveTimelineClips(context, clips.toList())
+    }
+    var codec by remember { mutableStateOf("HEVC") }
+    var quality by remember { mutableStateOf("High") }
+
+    val player = remember {
+        androidx.media3.exoplayer.ExoPlayer.Builder(context).build()
+    }
+    DisposableEffect(player) {
+        onDispose { player.release() }
+    }
+    val clipsKey = clips.joinToString("|") { it.uri }
+    LaunchedEffect(clipsKey) {
+        val items = clips.map { clip ->
+            val session = loadSession(context, clip.uri)
+            val builder = MediaItem.Builder().setUri(Uri.parse(clip.uri))
+            val trimStart = session?.trimStartMs ?: 0L
+            val trimEnd = session?.trimEndMs ?: 0L
+            if (trimStart > 0 || trimEnd > 0) {
+                val clipBuilder = MediaItem.ClippingConfiguration.Builder()
+                if (trimStart > 0) clipBuilder.setStartPositionUs(trimStart * 1000L)
+                if (trimEnd > 0) clipBuilder.setEndPositionUs(trimEnd * 1000L)
+                builder.setClippingConfiguration(clipBuilder.build())
+            }
+            builder.build()
+        }
+        player.setMediaItems(items)
+        player.prepare()
+    }
+
+    val timelineJob = ExportEngine.jobs.firstOrNull {
+        it.kind == "timeline" &&
+            (it.status == ExportStatus.QUEUED || it.status == ExportStatus.RENDERING)
+    }
+    // Free decoder memory for the render: pause the preview while a
+    // timeline export is queued/rendering.
+    LaunchedEffect(timelineJob?.id, timelineJob?.status) {
+        if (timelineJob != null) {
+            player.pause()
+        }
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Timeline") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to videos"
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            AndroidView(
+                factory = { ctx ->
+                    androidx.media3.ui.PlayerView(ctx).apply {
+                        this.player = player
+                        useController = true
+                    }
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(220.dp)
+                    .padding(horizontal = 16.dp, vertical = 12.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.Black)
+            )
+            Text(
+                text = "Preview is ungraded — each clip's saved grade, trim, " +
+                    "speed and caption bake in at export. Tap a clip to grade it.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(horizontal = 16.dp)
+            )
+            Box(
+                modifier = Modifier.padding(
+                    start = 16.dp, end = 16.dp, top = 12.dp
+                )
+            ) {
+                ExportSegmentedRow(
+                    options = listOf("H.264", "HEVC"),
+                    selected = codec,
+                    onSelect = { codec = it }
+                )
+            }
+            Box(
+                modifier = Modifier.padding(
+                    start = 16.dp, end = 16.dp, top = 8.dp
+                )
+            ) {
+                ExportSegmentedRow(
+                    options = listOf("Original", "High", "Medium", "Low"),
+                    selected = quality,
+                    onSelect = { quality = it }
+                )
+            }
+            val job = timelineJob
+            if (job != null) {
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(
+                                text = if (job.status == ExportStatus.RENDERING) {
+                                    "Rendering… ${job.progress}%" +
+                                        if (job.renderFps > 0.5f) {
+                                            " • ≈${job.renderFps.roundToInt()} fps"
+                                        } else {
+                                            ""
+                                        }
+                                } else {
+                                    "Queued"
+                                },
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.weight(1f)
+                            )
+                            TextButton(onClick = { ExportEngine.cancelJob(job.id) }) {
+                                Text("Cancel")
+                            }
+                        }
+                        LinearProgressIndicator(
+                            progress = { job.progress / 100f },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(top = 10.dp)
+                        )
+                        TextButton(onClick = onOpenExportJobs) {
+                            Text("View in Export Jobs")
+                        }
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        scope.launch {
+                            val first = clips.firstOrNull()
+                            val bitrate = if (first != null) {
+                                val probe = probeVideo(context, Uri.parse(first.uri))
+                                estimateBitrate(probe, codec, quality, "Source")
+                            } else {
+                                8_000_000
+                            }
+                            ExportEngine.enqueueTimeline(
+                                context, clips.toList(), codec, quality, bitrate
+                            )
+                        }
+                    },
+                    enabled = clips.isNotEmpty(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .height(52.dp)
+                ) {
+                    Text(
+                        text = "Export timeline",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                contentPadding = PaddingValues(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                item(key = "clips-header") {
+                    Text(
+                        text = "Clips (${clips.size})",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
+                if (clips.isEmpty()) {
+                    item(key = "empty") {
+                        Text(
+                            text = "No clips yet — add from the gallery below.",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                lazyColumnItems(clips, key = { "clip-" + it.uri }) { clip ->
+                    val clipIndex = clips.indexOf(clip)
+                    TimelineClipRow(
+                        clip = clip,
+                        onMoveUp = {
+                            if (clipIndex > 0) {
+                                clips.removeAt(clipIndex)
+                                clips.add(clipIndex - 1, clip)
+                                persistClips()
+                            }
+                        },
+                        onMoveDown = {
+                            if (clipIndex in 0 until clips.lastIndex) {
+                                clips.removeAt(clipIndex)
+                                clips.add(clipIndex + 1, clip)
+                                persistClips()
+                            }
+                        },
+                        onRemove = {
+                            clips.remove(clip)
+                            persistClips()
+                        },
+                        onEdit = {
+                            onOpenEditor(
+                                EditorTarget(
+                                    uri = Uri.parse(clip.uri),
+                                    name = clip.name,
+                                    width = clip.width,
+                                    height = clip.height
+                                )
+                            )
+                        }
+                    )
+                }
+                item(key = "add-header") {
+                    Text(
+                        text = "Add from gallery",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(top = 8.dp)
+                    )
+                }
+                val available = videos.filter { v ->
+                    clips.none { it.uri == v.uri.toString() }
+                }
+                lazyColumnItems(available, key = { "add-" + it.id }) { video ->
+                    TimelineAddRow(
+                        video = video,
+                        onAdd = {
+                            clips.add(
+                                TimelineClip(
+                                    uri = video.uri.toString(),
+                                    name = video.name,
+                                    width = video.width,
+                                    height = video.height
+                                )
+                            )
+                            persistClips()
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineThumb(uriString: String) {
+    val context = LocalContext.current
+    val thumb by produceState<Bitmap?>(initialValue = null, uriString) {
+        value = try {
+            withContext(Dispatchers.IO) {
+                context.contentResolver.loadThumbnail(
+                    Uri.parse(uriString), Size(240, 180), null
+                )
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+    Box(
+        modifier = Modifier
+            .size(width = 84.dp, height = 56.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+    ) {
+        val bmp = thumb
+        if (bmp != null) {
+            Image(
+                bitmap = bmp.asImageBitmap(),
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimelineClipRow(
+    clip: TimelineClip,
+    onMoveUp: () -> Unit,
+    onMoveDown: () -> Unit,
+    onRemove: () -> Unit,
+    onEdit: () -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(10.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                TimelineThumb(clip.uri)
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 12.dp, end = 4.dp)
+                ) {
+                    Text(
+                        text = clip.name,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (clip.width > 0 && clip.height > 0) {
+                        Text(
+                            text = "${clip.width}x${clip.height}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 4.dp)
+                        )
+                    }
+                }
+                IconButton(onClick = onEdit) {
+                    Icon(
+                        imageVector = Icons.Filled.Edit,
+                        contentDescription = "Edit clip",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(22.dp)
+                    )
+                }
+                TextButton(onClick = onRemove) { Text("✕") }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End
+            ) {
+                TextButton(onClick = onMoveUp) { Text("↑ Move up") }
+                TextButton(onClick = onMoveDown) { Text("↓ Move down") }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TimelineAddRow(video: VideoItem, onAdd: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            TimelineThumb(video.uri.toString())
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp, end = 4.dp)
+            ) {
+                Text(
+                    text = video.name,
+                    style = MaterialTheme.typography.titleSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${formatDuration(video.durationMs)}" +
+                        if (video.width > 0 && video.height > 0) {
+                            " • ${video.width}x${video.height}"
+                        } else {
+                            ""
+                        },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+            TextButton(onClick = onAdd) {
+                Text("Add")
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun ExportJobsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     val jobs = ExportEngine.jobs
@@ -5545,6 +5967,7 @@ private fun McLogsomeApp() {
     var pendingTarget by remember { mutableStateOf<EditorTarget?>(null) }
     var showSettings by remember { mutableStateOf(false) }
     var showExportJobs by remember { mutableStateOf(false) }
+    var showTimeline by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         ExportEngine.init(context)
@@ -5582,11 +6005,16 @@ private fun McLogsomeApp() {
         }
     }
 
-    BackHandler(enabled = editorTarget != null || showSettings || showExportJobs) {
+    BackHandler(
+        enabled = editorTarget != null || showSettings || showExportJobs ||
+            showTimeline
+    ) {
         if (showSettings && editorTarget == null) {
             showSettings = false
         } else if (showExportJobs && editorTarget == null) {
             showExportJobs = false
+        } else if (showTimeline && editorTarget == null) {
+            showTimeline = false
         } else {
             editorTarget = null
             editorSession = null
@@ -5627,6 +6055,15 @@ private fun McLogsomeApp() {
         )
     }
 
+    fun openEditorSmart(clicked: EditorTarget) {
+        if (hasSession(context, clicked.uri.toString())) {
+            pendingTarget = clicked
+        } else {
+            editorSession = null
+            editorTarget = clicked
+        }
+    }
+
     val target = editorTarget
     if (target != null) {
         EditorScreen(
@@ -5646,6 +6083,19 @@ private fun McLogsomeApp() {
         SettingsScreen(onBack = { showSettings = false })
     } else if (showExportJobs) {
         ExportJobsScreen(onBack = { showExportJobs = false })
+    } else if (showTimeline) {
+        TimelineScreen(
+            videos = videos,
+            onBack = { showTimeline = false },
+            onOpenEditor = { clicked ->
+                showTimeline = false
+                openEditorSmart(clicked)
+            },
+            onOpenExportJobs = {
+                showTimeline = false
+                showExportJobs = true
+            }
+        )
     } else {
         LibraryScreen(
             granted = granted,
@@ -5656,14 +6106,8 @@ private fun McLogsomeApp() {
             onImport = { importLauncher.launch(arrayOf("video/*")) },
             onOpenSettings = { showSettings = true },
             onOpenExportJobs = { showExportJobs = true },
-            onOpen = { clicked ->
-                if (hasSession(context, clicked.uri.toString())) {
-                    pendingTarget = clicked
-                } else {
-                    editorSession = null
-                    editorTarget = clicked
-                }
-            }
+            onOpenTimeline = { showTimeline = true },
+            onOpen = { clicked -> openEditorSmart(clicked) }
         )
     }
 }
