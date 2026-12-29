@@ -781,7 +781,9 @@ private data class VideoItem(
     val name: String,
     val durationMs: Long,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val sizeBytes: Long = 0L,
+    val mimeType: String = ""
 )
 
 private data class EditorTarget(
@@ -798,7 +800,9 @@ private fun loadVideos(context: Context): List<VideoItem> {
         MediaStore.Video.Media.DISPLAY_NAME,
         MediaStore.Video.Media.DURATION,
         MediaStore.Video.Media.WIDTH,
-        MediaStore.Video.Media.HEIGHT
+        MediaStore.Video.Media.HEIGHT,
+        MediaStore.Video.Media.SIZE,
+        MediaStore.Video.Media.MIME_TYPE
     )
     val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
     context.contentResolver.query(
@@ -813,6 +817,8 @@ private fun loadVideos(context: Context): List<VideoItem> {
         val durationColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.DURATION)
         val widthColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.WIDTH)
         val heightColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
+        val sizeColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
+        val mimeColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idColumn)
             videos += VideoItem(
@@ -821,7 +827,9 @@ private fun loadVideos(context: Context): List<VideoItem> {
                 name = cursor.getString(nameColumn) ?: "Video",
                 durationMs = cursor.getLong(durationColumn),
                 width = cursor.getInt(widthColumn),
-                height = cursor.getInt(heightColumn)
+                height = cursor.getInt(heightColumn),
+                sizeBytes = cursor.getLong(sizeColumn),
+                mimeType = cursor.getString(mimeColumn) ?: ""
             )
         }
     }
@@ -1011,27 +1019,30 @@ private fun HomeEntryCards(
     onTimeline: () -> Unit,
     onExportJobs: () -> Unit
 ) {
-    Column(
+    Row(
         modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         HomeEntryCard(
             icon = R.drawable.ic_home_timeline,
             title = "Timeline",
             subtitle = "Multi-clip editor",
-            onClick = onTimeline
+            onClick = onTimeline,
+            modifier = Modifier.weight(1f)
         )
         HomeEntryCard(
             icon = R.drawable.ic_home_gallery,
             title = "LOG Gallery",
-            subtitle = "$videoCount videos on this phone",
-            onClick = null
+            subtitle = "$videoCount videos",
+            onClick = null,
+            modifier = Modifier.weight(1f)
         )
         HomeEntryCard(
             icon = R.drawable.ic_home_jobs,
             title = "Export Jobs",
             subtitle = "Queue & history",
-            onClick = onExportJobs
+            onClick = onExportJobs,
+            modifier = Modifier.weight(1f)
         )
     }
 }
@@ -1042,48 +1053,35 @@ private fun HomeEntryCard(
     icon: Int,
     title: String,
     subtitle: String,
-    onClick: (() -> Unit)?
+    onClick: (() -> Unit)?,
+    modifier: Modifier = Modifier
 ) {
     Surface(
         onClick = onClick ?: {},
         color = MaterialTheme.colorScheme.surface,
-        shape = MaterialTheme.shapes.large,
-        modifier = Modifier.fillMaxWidth()
+        shape = RoundedCornerShape(20.dp),
+        modifier = modifier
     ) {
-        Row(
-            modifier = Modifier.padding(14.dp),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Column(modifier = Modifier.padding(12.dp)) {
             Icon(
                 painter = painterResource(icon),
                 contentDescription = null,
                 tint = MaterialTheme.colorScheme.primary,
-                modifier = Modifier.size(28.dp)
+                modifier = Modifier.size(24.dp)
             )
-            Column(
-                modifier = Modifier
-                    .weight(1f)
-                    .padding(start = 14.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleMedium,
-                    fontWeight = FontWeight.SemiBold
-                )
-                Text(
-                    text = subtitle,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-            }
-            if (onClick != null) {
-                Text(
-                    text = "›",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelLarge,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 2.dp),
+                maxLines = 2
+            )
         }
     }
 }
@@ -1110,7 +1108,7 @@ private fun LibraryScreen(
             text = {
                 Text(
                     if (info == "Timeline") {
-                        "Multi-clip editing (trim, split, stitch, text, speed, music) is on the roadmap. For now, tap a video below to grade a single clip."
+                        "Multi-clip timeline (stitch, split, music) is on the roadmap. For now, tap a video below to grade, trim, speed-ramp and caption a single clip."
                     } else {
                         "The export render engine is on the roadmap. The Export sheet in the editor already has codec, quality and resolution choices ready to wire up."
                     }
@@ -1240,24 +1238,50 @@ private fun LibraryScreen(
                 }
             }
             else -> {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(2),
+                LazyColumn(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding),
-                    contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    item(span = { GridItemSpan(maxLineSpan) }, key = "home-cards") {
+                    item(key = "home-cards") {
                         HomeEntryCards(
                             videoCount = videos.size,
                             onTimeline = { homeInfo = "Timeline" },
                             onExportJobs = onOpenExportJobs
                         )
                     }
-                    items(videos, key = { it.id }) { video ->
-                        VideoCard(
+                    item(key = "folder-line") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_settings_folder),
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                            Text(
+                                text = "LOG: 1 \u2022 ",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.padding(start = 8.dp)
+                            )
+                            Text(
+                                text = "${videos.size} videos",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                    item(key = "header") {
+                        Text(
+                            text = "LOG Videos (${videos.size})",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    lazyColumnItems(videos, key = { it.id }) { video ->
+                        VideoRow(
                             video = video,
                             onOpen = {
                                 onOpen(
@@ -1279,29 +1303,68 @@ private fun LibraryScreen(
 }
 
 @Composable
-private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
+private fun VideoRow(video: VideoItem, onOpen: () -> Unit) {
     val context = LocalContext.current
     val thumbnail by produceState<Bitmap?>(initialValue = null, video.uri) {
         value = try {
             withContext(Dispatchers.IO) {
-                context.contentResolver.loadThumbnail(video.uri, Size(420, 420), null)
+                context.contentResolver.loadThumbnail(video.uri, Size(336, 240), null)
             }
         } catch (e: Exception) {
             null
         }
     }
-
+    val trackInfo by produceState<Pair<String, Float?>?>(initialValue = null, video.uri) {
+        value = withContext(Dispatchers.IO) {
+            try {
+                val extractor = android.media.MediaExtractor()
+                extractor.setDataSource(context, video.uri, null)
+                var result: Pair<String, Float?>? = null
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/")) {
+                        val fpsValue = try {
+                            format.getFloat(
+                                android.media.MediaFormat.KEY_FRAME_RATE, 0f
+                            )
+                        } catch (e: Exception) {
+                            format.getInteger(
+                                android.media.MediaFormat.KEY_FRAME_RATE, 0
+                            ).toFloat()
+                        }
+                        result = mime to fpsValue.takeIf { it > 0f }
+                        break
+                    }
+                }
+                extractor.release()
+                result
+            } catch (e: Exception) {
+                null
+            }
+        }
+    }
+    val trackMime = trackInfo?.first ?: video.mimeType
+    val codecLabel = when {
+        trackMime.contains("hevc", true) || trackMime.contains("hvc", true) -> "HEVC"
+        trackMime.contains("avc", true) -> "H.264"
+        else -> "Video"
+    }
+    val fps = trackInfo?.second
     Surface(
         onClick = onOpen,
         color = MaterialTheme.colorScheme.surface,
-        shape = MaterialTheme.shapes.large,
+        shape = RoundedCornerShape(20.dp),
         modifier = Modifier.fillMaxWidth()
     ) {
-        Column {
+        Row(
+            modifier = Modifier.padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             Box(
                 modifier = Modifier
-                    .fillMaxWidth()
-                    .aspectRatio(16f / 9f)
+                    .size(width = 112.dp, height = 72.dp)
+                    .clip(RoundedCornerShape(12.dp))
                     .background(MaterialTheme.colorScheme.surfaceVariant)
             ) {
                 val bmp = thumbnail
@@ -1313,39 +1376,100 @@ private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
                         modifier = Modifier.fillMaxSize()
                     )
                 }
-                IconButton(
-                    onClick = onOpen,
+                Box(
                     modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(8.dp)
-                        .background(MaterialTheme.colorScheme.primary, CircleShape)
+                        .align(Alignment.TopStart)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.55f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Edit,
-                        contentDescription = "Edit video",
-                        tint = MaterialTheme.colorScheme.onPrimary,
-                        modifier = Modifier.size(20.dp)
+                    Text(
+                        text = codecLabel,
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(6.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(Color.Black.copy(alpha = 0.6f))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = formatDuration(video.durationMs),
+                        color = Color.White,
+                        style = MaterialTheme.typography.labelSmall,
+                        maxLines = 1
                     )
                 }
             }
-            Column(modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 12.dp, end = 4.dp)
+            ) {
                 Text(
                     text = video.name,
-                    style = MaterialTheme.typography.labelLarge,
+                    style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold,
-                    maxLines = 2,
+                    maxLines = 1,
                     overflow = TextOverflow.Ellipsis
                 )
-                val meta = if (video.width > 0 && video.height > 0) {
-                    "${formatDuration(video.durationMs)} • ${video.width}×${video.height}"
-                } else {
-                    formatDuration(video.durationMs)
+                Row(
+                    modifier = Modifier.padding(top = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(MaterialTheme.colorScheme.surfaceVariant)
+                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            text = "Video",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
+                        )
+                    }
+                    if (video.width > 0 && video.height > 0) {
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(MaterialTheme.colorScheme.primary)
+                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                        ) {
+                            Text(
+                                text = "${video.width}x${video.height}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onPrimary,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
+                val fpsText = fps?.let { "%.0f fps".format(it) } ?: "— fps"
                 Text(
-                    text = meta,
+                    text = "$fpsText \u2022 ${formatCacheSize(video.sizeBytes)}",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 4.dp)
+                    modifier = Modifier.padding(top = 6.dp),
+                    maxLines = 1
+                )
+            }
+            IconButton(onClick = onOpen) {
+                Icon(
+                    imageVector = Icons.Filled.Edit,
+                    contentDescription = "Edit video",
+                    tint = MaterialTheme.colorScheme.primary,
+                    modifier = Modifier.size(22.dp)
                 )
             }
         }

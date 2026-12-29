@@ -110,10 +110,17 @@ internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
                     val format = extractor.getTrackFormat(i)
                     val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: continue
                     if (mime.startsWith("video/")) {
-                        frameRate = format.getFloat(
-                            android.media.MediaFormat.KEY_FRAME_RATE,
-                            fps
-                        )
+                        frameRate = try {
+                            format.getFloat(
+                                android.media.MediaFormat.KEY_FRAME_RATE,
+                                fps
+                            )
+                        } catch (e: Exception) {
+                            format.getInteger(
+                                android.media.MediaFormat.KEY_FRAME_RATE,
+                                fps.toInt()
+                            ).toFloat()
+                        }
                         val durationUs = format.getLong(
                             android.media.MediaFormat.KEY_DURATION,
                             0L
