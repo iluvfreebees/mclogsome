@@ -3727,7 +3727,8 @@ private fun EditorScreen(
             cropPanY = crop.panY / 100f,
             cropFit = if (crop.fit) 1f else 0f,
             outputAspect = crop.aspect,
-            shortEdgeCap = resolutionShortEdgeCap(exportResolution)
+            shortEdgeCap = resolutionShortEdgeCap(exportResolution),
+            outputOetf = outputOetfForProfile(outputProfile)
         )
     }
 

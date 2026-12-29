@@ -423,6 +423,7 @@ class GradeRenderer(
         uniform1f("uColorDenoise", u.colorDenoise)
         uniform1f("uDenoiseScale", 1f)
         uniform1f("uDenoiseQuality", u.denoiseQuality)
+        uniform1f("uOutputOetf", 0f)
         uniform1f("uRotateUv", 0f)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
@@ -820,6 +821,7 @@ class GradeRenderer(
             uniform float uDownscale;
             uniform float uDenoiseScale;
             uniform float uDenoiseQuality;
+            uniform float uOutputOetf;
             uniform int uRotStep;
             uniform float uRotateUv;
 
@@ -1418,7 +1420,39 @@ class GradeRenderer(
                 );
                 color += (ign - 0.5) / 255.0;
 
-                outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
+                vec3 hdrColor = clamp(color, 0.0, 1.0);
+                if (uOutputOetf > 0.5) {
+                    // Graded SDR (BT.709 gamma) -> linear, BT.709 ->
+                    // BT.2020 primaries, then HLG/PQ OETF. SDR white
+                    // (1.0) maps to 1000 nits in both flavours.
+                    vec3 lin = pow(hdrColor, vec3(2.2));
+                    lin = vec3(
+                        lin.r * 0.6274 + lin.g * 0.0691 + lin.b * 0.0164,
+                        lin.r * 0.3293 + lin.g * 0.9195 + lin.b * 0.0880,
+                        lin.r * 0.0433 + lin.g * 0.0114 + lin.b * 0.9455
+                    );
+                    lin = clamp(lin, 0.0, 1.0);
+                    if (uOutputOetf < 1.5) {
+                        // HLG OETF (ARIB STD-B67).
+                        float a = 0.17883277;
+                        float b = 0.28466892;
+                        float c = 0.55991073;
+                        vec3 lo = sqrt(3.0 * lin);
+                        vec3 hi = a * log(max(12.0 * lin - b, 0.000001)) + c;
+                        hdrColor = mix(hi, lo, vec3(lessThanEqual(lin, vec3(1.0 / 12.0))));
+                    } else {
+                        // PQ OETF (ST 2084); x is linear scaled to
+                        // 10000 nits, so SDR white maps to 1000 nits.
+                        float m1 = 0.1593017578125;
+                        float m2 = 78.84375;
+                        float c1 = 0.8359375;
+                        float c2 = 18.8515625;
+                        float c3 = 18.6875;
+                        vec3 xm = pow(lin * 0.1, vec3(m1));
+                        hdrColor = pow((c1 + c2 * xm) / (1.0 + c3 * xm), vec3(m2));
+                    }
+                }
+                outColor = vec4(clamp(hdrColor, 0.0, 1.0), 1.0);
             }
         """.trimIndent()
 

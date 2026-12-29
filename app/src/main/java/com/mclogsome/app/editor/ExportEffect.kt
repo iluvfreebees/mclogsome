@@ -38,7 +38,9 @@ class GradeExportSnapshot(
     /** Null = full source frame aspect. */
     val outputAspect: Float?,
     /** Null = source resolution. Otherwise the output short edge cap. */
-    val shortEdgeCap: Int?
+    val shortEdgeCap: Int?,
+    /** 0 = SDR passthrough, 1 = HLG OETF, 2 = PQ OETF. */
+    val outputOetf: Float = 0f
 )
 
 private const val COPY_FRAGMENT = """
@@ -175,6 +177,7 @@ private class GradeExportShaderProgram(
         uniform1f("uColorDenoise", u.colorDenoise)
         uniform1f("uDenoiseScale", 1f)
         uniform1f("uDenoiseQuality", u.denoiseQuality)
+        uniform1f("uOutputOetf", snapshot.outputOetf)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)

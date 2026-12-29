@@ -52,6 +52,15 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 
+/** Output pill -> shader OETF selector (0 SDR, 1 HLG, 2 PQ). */
+fun outputOetfForProfile(profile: String): Float = when (profile) {
+    "BT.2100 HLG" -> 1f
+    "BT.2100 PQ" -> 2f
+    else -> 0f
+}
+
+fun isHdrProfile(profile: String): Boolean = outputOetfForProfile(profile) > 0.5f
+
 enum class ExportStatus { QUEUED, RENDERING, DONE, FAILED, CANCELLED }
 
 class ExportJobState(
@@ -643,13 +652,20 @@ object ExportEngine {
                 job.renderFps = 0f
                 val renderStartMs = System.currentTimeMillis()
                 job.startedAtMs = renderStartMs
-                val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+                // HDR outputs always encode HEVC Main10 (H.264 path has
+                // no HDR10 profile on this pipeline).
+                val hdr = isHdrProfile(job.outputProfile)
+                val mime = if (hdr || job.codec == "HEVC") {
+                    MimeTypes.VIDEO_H265
+                } else {
+                    MimeTypes.VIDEO_H264
+                }
                 val ok = exportVideo(
                     context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
                     job.frameRateLabel.toIntOrNull(), !job.includeAudio,
                     job.trimStartMs, job.trimEndMs, job.speed,
                     job.overlayText, job.overlaySize, job.overlayPosition,
-                    job.musicUri, job.musicGain, job.quality
+                    job.musicUri, job.musicGain, job.quality, job.outputProfile
                 ) { p ->
                     job.progress = p
                     if (totalFrames > 0) {
@@ -695,7 +711,8 @@ object ExportEngine {
     private suspend fun snapshotFromSession(
         context: Context,
         session: EditSession?,
-        resolutionLabel: String
+        resolutionLabel: String,
+        outputOetfOverride: Float? = null
     ): GradeExportSnapshot {
         val lutData = session?.lutUri?.let { uriString ->
             withContext(Dispatchers.IO) {
@@ -740,7 +757,9 @@ object ExportEngine {
             cropPanY = crop.panY / 100f,
             cropFit = if (crop.fit) 1f else 0f,
             outputAspect = crop.aspect,
-            shortEdgeCap = resolutionShortEdgeCap(resolutionLabel)
+            shortEdgeCap = resolutionShortEdgeCap(resolutionLabel),
+            outputOetf = outputOetfOverride
+                ?: outputOetfForProfile(session?.output ?: "BT.709 SDR")
         )
     }
 
@@ -797,7 +816,8 @@ object ExportEngine {
         if (clips.isEmpty()) throw IllegalStateException("Timeline is empty.")
         val items = clips.map { clip ->
             val session = loadSession(context, clip.uri)
-            val snapshot = snapshotFromSession(context, session, "Source")
+            // Timeline exports are always SDR (job outputProfile forced).
+            val snapshot = snapshotFromSession(context, session, "Source", 0f)
             val mediaBuilder = MediaItem.Builder().setUri(Uri.parse(clip.uri))
             val trimStart = clip.trimStartMs
             val trimEnd = clip.trimEndMs
@@ -891,6 +911,7 @@ object ExportEngine {
         musicUri: String,
         musicGain: Float,
         qualityLabel: String,
+        outputProfile: String = "BT.709 SDR",
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
@@ -926,12 +947,23 @@ object ExportEngine {
                     emptyList()
                 )
             ).build()
-            val composition = Composition.Builder(
+            val compositionBuilder = Composition.Builder(
                 mutableListOf(
                     EditedMediaItemSequence(listOf(item)),
                     EditedMediaItemSequence(listOf(musicItem), true)
                 )
-            ).build()
+            )
+            if (isHdrProfile(outputProfile)) {
+                compositionBuilder.setHdrMode(Composition.HDR_MODE_KEEP_HDR)
+            }
+            val composition = compositionBuilder.build()
+            starter = { transformer: Transformer ->
+                transformer.start(composition, output.absolutePath)
+            }
+        } else if (isHdrProfile(outputProfile)) {
+            val composition = Composition.Builder(
+                listOf(EditedMediaItemSequence(listOf(item)))
+            ).setHdrMode(Composition.HDR_MODE_KEEP_HDR).build()
             starter = { transformer: Transformer ->
                 transformer.start(composition, output.absolutePath)
             }
@@ -946,7 +978,8 @@ object ExportEngine {
             android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
         }
         return runTransformerExport(
-            context, videoMime, bitrate, onProgress, starter, bitrateMode
+            context, videoMime, bitrate, onProgress, starter, bitrateMode,
+            hdrProfile = if (isHdrProfile(outputProfile)) outputProfile else null
         )
     }
 
@@ -956,17 +989,30 @@ object ExportEngine {
         bitrate: Int,
         onProgress: (Int) -> Unit,
         starter: (Transformer) -> Unit,
-        bitrateMode: Int = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        bitrateMode: Int = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
+        hdrProfile: String? = null
     ): Boolean = suspendCancellableCoroutine { cont ->
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
-        val encoderFactory = DefaultEncoderFactory.Builder(context)
-            .setRequestedVideoEncoderSettings(
-                VideoEncoderSettings.Builder()
-                    .setBitrate(bitrate)
-                    .setBitrateMode(bitrateMode)
-                    .setiFrameIntervalSeconds(1f)
-                    .build()
+        val settingsBuilder = VideoEncoderSettings.Builder()
+            .setBitrate(bitrate)
+            .setBitrateMode(bitrateMode)
+            .setiFrameIntervalSeconds(1f)
+        if (hdrProfile != null) {
+            // 10-bit HEVC: HDR10 profile for PQ, Main10 for HLG. Level
+            // 5.1 covers 4K-class open-gate sources at <=60fps.
+            val profile = if (hdrProfile == "BT.2100 PQ") {
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
+            } else {
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            }
+            settingsBuilder.setEncodingProfileLevel(
+                profile,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
             )
+            AppLog.add("HDR encode requested: $hdrProfile")
+        }
+        val encoderFactory = DefaultEncoderFactory.Builder(context)
+            .setRequestedVideoEncoderSettings(settingsBuilder.build())
             .build()
         val transformer = Transformer.Builder(context)
             .setVideoMimeType(videoMime)
