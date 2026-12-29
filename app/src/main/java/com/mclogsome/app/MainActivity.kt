@@ -1901,7 +1901,7 @@ private fun PlaybackControls(
             ) {
                 player.seekTo(trimStartMs)
             }
-            delay(50)
+            delay(100)
         }
     }
 
@@ -4323,7 +4323,7 @@ private fun ExportPage(
     }
     var frameRateLabel by remember(targetUri) { mutableStateOf("Source") }
     var audioLabel by remember(targetUri) { mutableStateOf("Keep audio") }
-    var fileName by remember(targetUri, defaultFileName) {
+    var fileName by remember(targetUri) {
         mutableStateOf(defaultFileName)
     }
     var bitrateMbps by remember(targetUri) { mutableStateOf(8f) }
