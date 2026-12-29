@@ -713,12 +713,12 @@ private fun clearCacheDir(dir: File): Int =
 
 private fun proxyFileFor(context: Context, videoUri: Uri): File {
     val dir = proxyDir(context)
-    val name = Integer.toHexString(videoUri.toString().hashCode()) + ".mp4"
+    val name = Integer.toHexString(videoUri.toString().hashCode()) + "_v2.mp4"
     return File(dir, name)
 }
 
 /**
- * Proxy transcode (max 1280px long edge, H.264) via Media3 Transformer,
+ * Proxy transcode (max 1920px long edge, H.264) via Media3 Transformer,
  * which applies source rotation itself. Suspends until done; cancelling
  * cancels the export. The preview keeps playing the full-res source.
  */
@@ -753,7 +753,7 @@ private suspend fun generateProxy(
     val dispW = if (swapped) srcH else srcW
     val dispH = if (swapped) srcW else srcH
     val longEdge = maxOf(dispW, dispH)
-    val scale = if (longEdge > 1280 && longEdge > 0) 1280f / longEdge else 1f
+    val scale = if (longEdge > 1920 && longEdge > 0) 1920f / longEdge else 1f
 
     val mediaItem = MediaItem.Builder().setUri(uri).build()
     val itemBuilder = EditedMediaItem.Builder(mediaItem)
@@ -2004,8 +2004,7 @@ private fun PlaybackControls(
     player: ExoPlayer,
     trimStartMs: Long = 0L,
     trimEndMs: Long = 0L,
-    speed: Float = 1f,
-    onPlayingChange: (Boolean) -> Unit = {}
+    speed: Float = 1f
 ) {
     var isPlaying by remember(player) { mutableStateOf(false) }
     var positionMs by remember(player) { mutableStateOf(0L) }
@@ -2015,10 +2014,6 @@ private fun PlaybackControls(
 
     LaunchedEffect(player, speed) {
         player.playbackParameters = PlaybackParameters(speed)
-    }
-
-    LaunchedEffect(isPlaying) {
-        onPlayingChange(isPlaying)
     }
 
     LaunchedEffect(player, trimStartMs, trimEndMs) {
@@ -3428,7 +3423,6 @@ private fun EditorScreen(
     var backdropIndex by remember { mutableStateOf(0) }
     var proxyProgress by remember { mutableStateOf<Int?>(null) }
     var proxyStarted by remember(target.uri) { mutableStateOf(false) }
-    var proxyReady by remember(target.uri) { mutableStateOf(false) }
     // Letterbox stays grey (triple-tap cycles a 1-entry list = no-op).
     val backdropColors = listOf(Color(0xFF2A2A2A))
     var lutUri by remember(target.uri) {
@@ -3463,10 +3457,6 @@ private fun EditorScreen(
     // Playback position state lives inside PlaybackControls.
 
     var openAutoplay by remember { mutableStateOf(false) }
-    val initialMediaUri = remember(target.uri) {
-        val proxy = proxyFileFor(context, target.uri)
-        if (proxy.exists()) Uri.fromFile(proxy) else target.uri
-    }
     val player = remember(target.uri, context) {
         ExoPlayer.Builder(context).build()
     }
@@ -3474,7 +3464,7 @@ private fun EditorScreen(
         GradeRenderer(onSurfaceReady = { surface ->
             player.setVideoSurface(surface)
             if (player.playbackState == Player.STATE_IDLE) {
-                player.setMediaItem(MediaItem.fromUri(initialMediaUri))
+                player.setMediaItem(MediaItem.fromUri(target.uri))
                 player.prepare()
                 openAutoplay = true
                 player.play()
@@ -3824,7 +3814,6 @@ private fun EditorScreen(
         val file = proxyFileFor(context, target.uri)
         if (file.exists()) {
             proxyStarted = true
-            proxyReady = true
             return@LaunchedEffect
         }
         proxyStarted = true
@@ -3833,27 +3822,6 @@ private fun EditorScreen(
         if (!ok) file.delete()
         AppLog.add("proxy cache ${if (ok) "built" else "failed"} for ${target.name}")
         proxyProgress = null
-        if (ok) proxyReady = true
-    }
-
-    // Once the proxy exists, preview from it (cheaper decode + shading);
-    // exports always render from the full-res source. Position and
-    // play state carry over the switch.
-    LaunchedEffect(proxyReady) {
-        if (!proxyReady) return@LaunchedEffect
-        val file = proxyFileFor(context, target.uri)
-        if (!file.exists()) return@LaunchedEffect
-        val proxyUri = Uri.fromFile(file)
-        val currentUri = player.currentMediaItem?.localConfiguration?.uri
-            ?: return@LaunchedEffect
-        if (currentUri != proxyUri) {
-            val pos = player.currentPosition
-            val wasPlaying = player.isPlaying
-            player.setMediaItem(MediaItem.fromUri(proxyUri))
-            player.prepare()
-            if (pos > 0) player.seekTo(pos)
-            if (wasPlaying) player.play()
-        }
     }
 
     Scaffold(
@@ -4117,12 +4085,7 @@ private fun EditorScreen(
                 player = player,
                 trimStartMs = trimStartState.value,
                 trimEndMs = trimEndState.value,
-                speed = speedState.value,
-                onPlayingChange = { playing ->
-                    renderer.previewPlaying = playing
-                    renderer.previewDenoiseScale = if (playing) 0.55f else 1f
-                    glViewHolder[0]?.requestRender()
-                }
+                speed = speedState.value
             )
 
             // Drag handle: drag down to collapse back to the big video,

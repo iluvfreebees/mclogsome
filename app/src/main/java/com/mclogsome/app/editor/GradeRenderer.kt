@@ -111,7 +111,7 @@ class GradeRenderer(
     @Volatile
     var previewDenoiseScale: Float = 1f
 
-    /** While playing, the grade renders at 0.6x and blits up (DRS). */
+    /** While playing, the grade renders at 0.75x and blits up (DRS). */
     @Volatile
     var previewPlaying: Boolean = false
 
@@ -353,13 +353,12 @@ class GradeRenderer(
         st.getTransformMatrix(transformMatrix)
 
         val u = uniforms
-        // Dynamic resolution while playing: grade into a 0.6x target
-        // and blit up. The full grade shader at box size is the preview
-        // bottleneck on midrange GPUs; paused frames render full-res.
-        val useDrs = previewPlaying && blitProgram != 0 &&
-            gradeTextureId[0] != 0 && boxWidth > 480 && boxHeight > 320
-        val renderW = if (useDrs) (boxWidth * 0.6f).toInt().coerceAtLeast(320) else boxWidth
-        val renderH = if (useDrs) (boxHeight * 0.6f).toInt().coerceAtLeast(240) else boxHeight
+        // DRS disabled: preview always renders at full box resolution
+        // (maximum quality at all times; the FBO/blit path above stays
+        // dormant for a possible future re-enable).
+        val useDrs = false
+        val renderW = if (useDrs) (boxWidth * 0.75f).toInt().coerceAtLeast(320) else boxWidth
+        val renderH = if (useDrs) (boxHeight * 0.75f).toInt().coerceAtLeast(240) else boxHeight
         if (useDrs && (renderW != gradeW || renderH != gradeH)) {
             allocateGradeTexture(renderW, renderH)
         }
@@ -415,9 +414,10 @@ class GradeRenderer(
         uniform1f("uTint", u.tint)
         uniform1f("uSaturation", u.saturation)
         uniform1f("uVibrance", u.vibrance)
-        uniform1f("uDenoise", u.denoise * previewDenoiseScale)
-        uniform1f("uColorDenoise", u.colorDenoise * previewDenoiseScale)
-        uniform1f("uDenoiseScale", previewDenoiseScale)
+        uniform1f("uDenoise", u.denoise)
+        uniform1f("uColorDenoise", u.colorDenoise)
+        uniform1f("uDenoiseScale", 1f)
+        uniform1f("uRotateUv", 0f)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)
@@ -814,6 +814,7 @@ class GradeRenderer(
             uniform float uDownscale;
             uniform float uDenoiseScale;
             uniform int uRotStep;
+            uniform float uRotateUv;
 
             uniform float uExposure;
             uniform float uContrast;
@@ -881,11 +882,22 @@ class GradeRenderer(
             }
 
             vec2 rotUv(vec2 uv, int step) {
-                // The SurfaceTexture transform matrix already carries the
-                // display rotation for rotated buffers (same path that made
-                // PlayerView show these clips upright), so no extra UV
-                // rotation is applied here.
+                // Preview: the SurfaceTexture transform matrix already
+                // carries the display rotation, so this stays identity
+                // (uRotateUv = 0). Export: input textures are stored-
+                // orientation, so rotate display-space UVs into stored
+                // space here (uRotateUv = 1) to bake rotation into pixels.
+                if (uRotateUv < 0.5) return uv;
+                if (step == 1) return vec2(uv.y, 1.0 - uv.x);
+                if (step == 2) return vec2(1.0 - uv.x, 1.0 - uv.y);
+                if (step == 3) return vec2(1.0 - uv.y, uv.x);
                 return uv;
+            }
+
+            vec2 prevUv(vec2 uv) {
+                // Previous-frame store is display-oriented in preview
+                // but stored-oriented in export; rotUv bridges export.
+                return uRotateUv > 0.5 ? rotUv(uv, uRotStep) : uv;
             }
 
             vec3 sampleVideo(vec2 uv) {
@@ -919,7 +931,7 @@ class GradeRenderer(
                         // (5x5 -> 3x3) while video is playing.
                         if (uDenoiseScale < 0.8 &&
                             (dx == -2 || dx == 2 || dy == -2 || dy == 2)) continue;
-                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius);
+                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius * 0.55);
                         float dist = length(s - center);
                         float spatial = exp(-float(dx * dx + dy * dy) * 0.22);
                         float w = spatial * exp(-dist * dist * 40.0);
@@ -937,7 +949,7 @@ class GradeRenderer(
                 vec3 centerYcc = toYcbcr(center);
                 vec2 chromaSum = centerYcc.yz;
                 float wsum = 1.0;
-                float stepPx = uDenoiseRadius * 1.5;
+                float stepPx = uDenoiseRadius * 1.0;
                 for (int dx = -2; dx <= 2; dx++) {
                     for (int dy = -2; dy <= 2; dy++) {
                         if (dx == 0 && dy == 0) continue;
@@ -946,8 +958,10 @@ class GradeRenderer(
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * stepPx);
                         vec3 sYcc = toYcbcr(s);
                         float lumaDiff = abs(sYcc.x - centerYcc.x);
+                        vec2 chromaDiff = sYcc.yz - centerYcc.yz;
                         float spatial = exp(-float(dx * dx + dy * dy) * 0.18);
-                        float w = spatial * exp(-lumaDiff * lumaDiff * 60.0);
+                        float w = spatial * exp(-lumaDiff * lumaDiff * 60.0) *
+                            exp(-dot(chromaDiff, chromaDiff) * 30.0);
                         chromaSum += sYcc.yz * w;
                         wsum += w;
                     }
@@ -1087,13 +1101,15 @@ class GradeRenderer(
                         float dLuma = 1.0;
                         float dChroma = 1.0;
                         vec3 prevSum = vec3(0.0);
+                        vec3 prevCenter = vec3(0.0);
                         for (int dx = -1; dx <= 1; dx++) {
                             for (int dy = -1; dy <= 1; dy++) {
                                 vec3 p = texture(
                                     uPrevTex,
-                                    baseUv + vec2(float(dx), float(dy)) * uPrevTexel
+                                    prevUv(baseUv + vec2(float(dx), float(dy)) * uPrevTexel)
                                 ).rgb;
                                 vec3 pYcc = toYcbcr(p);
+                                if (dx == 0 && dy == 0) prevCenter = pYcc;
                                 prevSum += pYcc;
                                 dLuma = min(dLuma, abs(pYcc.x - curYcc.x));
                                 dChroma = min(
@@ -1102,35 +1118,35 @@ class GradeRenderer(
                                 );
                             }
                         }
-                        // 3x3-averaged previous frame: blending toward
-                        // this (instead of the single previous pixel)
-                        // cuts noise far harder on static areas while
-                        // the motion mask above still protects movement.
-                        vec3 prevYcc = prevSum / 9.0;
-                        float motionL = smoothstep(0.015, 0.10, dLuma);
-                        float motionC = smoothstep(0.02, 0.14, dChroma);
+                        // Blend toward a center/average mix of the
+                        // previous frame: averaging cuts noise harder
+                        // on static areas, but the center weight keeps
+                        // fine detail (lettering, edges) from smearing.
+                        vec3 prevYcc = mix(prevCenter, prevSum / 9.0, 0.5);
+                        float motionL = smoothstep(0.010, 0.060, dLuma);
+                        float motionC = smoothstep(0.015, 0.090, dChroma);
                         vec3 blended = curYcc;
                         if (uDenoise > 0.5) {
                             float tw = clamp(uDenoise / 100.0, 0.0, 1.0) *
-                                0.9 * (1.0 - motionL);
+                                0.85 * (1.0 - motionL);
                             blended.x = mix(blended.x, prevYcc.x, tw);
                         }
                         if (uColorDenoise > 0.5) {
                             float tw = clamp(uColorDenoise / 100.0, 0.0, 1.0) *
-                                0.9 * (1.0 - motionC);
+                                0.85 * (1.0 - motionC);
                             blended.yz = mix(blended.yz, prevYcc.yz, tw);
                         }
                         color = fromYcbcr(blended);
                     }
                     vec3 blurred = edgePreservingBlur(color, baseUv);
                     if (uDenoise > 0.5) {
-                        color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
+                        color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.85);
                     }
                     if (uColorDenoise > 0.5) {
                         vec3 chromaClean = chromaBlur(color, baseUv);
                         color = mix(
                             color, chromaClean,
-                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.95
+                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.9
                         );
                     }
                     if (uBlurFx > 0.5) {

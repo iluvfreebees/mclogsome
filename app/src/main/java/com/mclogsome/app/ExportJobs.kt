@@ -613,7 +613,7 @@ object ExportEngine {
                     job.frameRateLabel.toIntOrNull(), !job.includeAudio,
                     job.trimStartMs, job.trimEndMs, job.speed,
                     job.overlayText, job.overlaySize, job.overlayPosition,
-                    job.musicUri, job.musicGain
+                    job.musicUri, job.musicGain, job.quality
                 ) { p ->
                     job.progress = p
                     if (totalFrames > 0) {
@@ -825,7 +825,12 @@ object ExportEngine {
                 val elapsedSec = (System.currentTimeMillis() - renderStartMs) / 1000f
                 if (elapsedSec > 0.5f) job.renderFps = job.framesDone / elapsedSec
             }
-        }) { it.start(composition, temp.absolutePath) }
+        }, starter = { it.start(composition, temp.absolutePath) },
+            bitrateMode = if (job.quality == "Original" || job.quality == "High") {
+                android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+            } else {
+                android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+            })
         if (!ok) throw IllegalStateException("Timeline encoder reported an error.")
         return withContext(Dispatchers.IO) {
             copyToDestination(context, temp, job.outputName, loadExportFolderUri(context))
@@ -849,6 +854,7 @@ object ExportEngine {
         overlayPosition: Int,
         musicUri: String,
         musicGain: Float,
+        qualityLabel: String,
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
@@ -898,7 +904,14 @@ object ExportEngine {
                 transformer.start(item, output.absolutePath)
             }
         }
-        return runTransformerExport(context, videoMime, bitrate, onProgress, starter)
+        val bitrateMode = if (qualityLabel == "Original" || qualityLabel == "High") {
+            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_CBR
+        } else {
+            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+        }
+        return runTransformerExport(
+            context, videoMime, bitrate, onProgress, starter, bitrateMode
+        )
     }
 
     private suspend fun runTransformerExport(
@@ -906,16 +919,15 @@ object ExportEngine {
         videoMime: String,
         bitrate: Int,
         onProgress: (Int) -> Unit,
-        starter: (Transformer) -> Unit
+        starter: (Transformer) -> Unit,
+        bitrateMode: Int = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
     ): Boolean = suspendCancellableCoroutine { cont ->
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val encoderFactory = DefaultEncoderFactory.Builder(context)
             .setRequestedVideoEncoderSettings(
                 VideoEncoderSettings.Builder()
                     .setBitrate(bitrate)
-                    .setBitrateMode(
-                        android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
-                    )
+                    .setBitrateMode(bitrateMode)
                     .setiFrameIntervalSeconds(1f)
                     .build()
             )

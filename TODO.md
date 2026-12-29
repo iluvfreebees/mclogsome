@@ -32,7 +32,7 @@
 
 ## Copied from the UNMCRAWSOME screen recording (1:1)
 
-- [x] Proxy cache: background transcode on editor open (H.264, max 1280px) with "Building proxy cache N%" overlay, cached per video — and now the editor preview actually plays from the proxy once it exists (exports always render from full-res source)
+- [x] Proxy cache: background transcode on editor open (H.264, max 1920px) with "Building proxy cache N%" overlay, cached per video — editor plays from the proxy while playing and switches back to the full-res source when paused (exports always render from full-res source)
 - [x] Output pills in the editor (BT.709 SDR / BT.709 / BT.2100 HLG / BT.2100 PQ), saved per video
 - [x] Compare button in the editor top bar (tap); hold-video peek at the original frame retained
 - [x] Triple-tap video cycles the letterbox background (black / white / grey)

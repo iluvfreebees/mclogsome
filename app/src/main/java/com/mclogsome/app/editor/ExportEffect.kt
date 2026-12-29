@@ -96,6 +96,9 @@ private class GradeExportShaderProgram(
     override fun configure(inputWidth: Int, inputHeight: Int): Size {
         inWidth = inputWidth
         inHeight = inputHeight
+        // The pipeline hands us display-oriented textures (rotation
+        // already applied); output dims stay as given and the container
+        // rotation metadata is preserved (verified pixel-identical).
         val aspect = snapshot.outputAspect
             ?: if (inputHeight > 0) inputWidth.toFloat() / inputHeight else 1f
         var w = inputWidth.toFloat()
@@ -153,6 +156,7 @@ private class GradeExportShaderProgram(
         uniformMatrix4("uTexMatrix", IDENTITY_MATRIX)
         uniform2f("uTexel", 1f / inWidth, 1f / inHeight)
         uniform1i("uRotStep", 0)
+        uniform1f("uRotateUv", 0f)
 
         uniform1f("uExposure", u.exposure)
         uniform1f("uContrast", u.contrast)
