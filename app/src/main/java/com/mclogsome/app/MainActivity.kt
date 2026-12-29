@@ -3286,6 +3286,15 @@ private fun EditorScreen(
     var exportQuality by remember { mutableStateOf("Original") }
     var exportResolution by remember { mutableStateOf("Source") }
     var exportFolderUri by remember { mutableStateOf(loadExportFolderUri(context)) }
+    var exportMusicUri by remember {
+        mutableStateOf(appPrefs(context).getString("export_music_uri", "") ?: "")
+    }
+    var exportMusicName by remember {
+        mutableStateOf(appPrefs(context).getString("export_music_name", "") ?: "")
+    }
+    var exportMusicGain by remember {
+        mutableStateOf(appPrefs(context).getFloat("export_music_gain", 1f))
+    }
     var showExportPage by remember { mutableStateOf(false) }
 
     BackHandler(enabled = showExportPage) {
@@ -3462,6 +3471,28 @@ private fun EditorScreen(
                     overlayPosition = overlayPosState.value
                 )
             }
+        }
+    }
+
+    val exportMusicLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            val name = queryDisplayName(context, uri) ?: "Music track"
+            exportMusicUri = uri.toString()
+            exportMusicName = name
+            appPrefs(context).edit()
+                .putString("export_music_uri", uri.toString())
+                .putString("export_music_name", name)
+                .apply()
         }
     }
 
@@ -4153,6 +4184,22 @@ private fun EditorScreen(
                 overlayPosState.value = v
                 maybeSaveSession(gradeState.value, curvesState.value)
             },
+            musicUri = exportMusicUri,
+            musicName = exportMusicName,
+            musicGain = exportMusicGain,
+            onMusicGainChange = { v ->
+                exportMusicGain = v
+                appPrefs(context).edit().putFloat("export_music_gain", v).apply()
+            },
+            onPickMusic = { exportMusicLauncher.launch(arrayOf("audio/*")) },
+            onRemoveMusic = {
+                exportMusicUri = ""
+                exportMusicName = ""
+                appPrefs(context).edit()
+                    .putString("export_music_uri", "")
+                    .putString("export_music_name", "")
+                    .apply()
+            },
             onBack = { showExportPage = false },
             onExport = { fileName, frameRateLabel, includeAudio, bitrate ->
                 ExportEngine.enqueue(
@@ -4161,6 +4208,7 @@ private fun EditorScreen(
                     frameRateLabel, includeAudio, bitrate,
                     trimStartState.value, trimEndState.value, speedState.value,
                     overlayTextState.value, overlaySizeState.value, overlayPosState.value,
+                    exportMusicUri, exportMusicGain,
                     captureExportSnapshot()
                 )
             },
@@ -4307,6 +4355,12 @@ private fun ExportPage(
     onOverlaySizeChange: (Float) -> Unit,
     overlayPosition: Int,
     onOverlayPositionChange: (Int) -> Unit,
+    musicUri: String,
+    musicName: String,
+    musicGain: Float,
+    onMusicGainChange: (Float) -> Unit,
+    onPickMusic: () -> Unit,
+    onRemoveMusic: () -> Unit,
     onBack: () -> Unit,
     onExport: (
         fileName: String,
@@ -4497,6 +4551,54 @@ private fun ExportPage(
                     selected = audioLabel,
                     onSelect = { audioLabel = it }
                 )
+            }
+
+            ExportSectionHeader("Music")
+            ExportCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Background music",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (musicUri.isBlank()) {
+                                "None — clip audio only"
+                            } else {
+                                "$musicName (loops)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (musicUri.isBlank()) {
+                        TextButton(onClick = onPickMusic) {
+                            Text("Add")
+                        }
+                    } else {
+                        TextButton(onClick = onRemoveMusic) {
+                            Text("Remove")
+                        }
+                    }
+                }
+                if (musicUri.isNotBlank()) {
+                    SliderRow(
+                        label = "Music volume",
+                        value = musicGain,
+                        valueRange = 0f..2f,
+                        resetValue = 1f,
+                        format = { "%.0f%%".format(it * 100f) },
+                        onValueChange = onMusicGainChange
+                    )
+                }
             }
 
             ExportSectionHeader("Text overlay")

@@ -65,7 +65,7 @@
 ## Roadmap
 
 - [x] Timeline v1: clip list with add/remove/reorder, playlist preview, composition export baking each clip's saved grade/trim/speed/caption; queued like single exports
-- [x] Timeline background music: pick an audio file (Opus/MP3/FLAC…), loops under the whole timeline at export
+- [x] Background music for timeline and single-clip exports: pick an audio file (Opus/MP3/FLAC…), loops underneath, volume 0–200%
 - [x] Timeline per-clip trim/speed UI (expand a clip) + split at midpoint; clip trim/speed captured from the editor session at add time and persisted per clip
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [ ] Adaptive denoise quality (live preview vs export pass)

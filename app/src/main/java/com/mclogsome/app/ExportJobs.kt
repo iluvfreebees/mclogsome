@@ -448,6 +448,8 @@ object ExportEngine {
         overlayText: String,
         overlaySize: Float,
         overlayPosition: Int,
+        musicUri: String = "",
+        musicGain: Float = 1f,
         snapshot: GradeExportSnapshot
     ): ExportJobState {
         init(context)
@@ -469,7 +471,9 @@ object ExportEngine {
             overlayText = overlayText,
             overlaySize = overlaySize.coerceIn(0.6f, 2.5f),
             overlayPosition = overlayPosition.coerceIn(0, 2),
-            createdAt = System.currentTimeMillis()
+            createdAt = System.currentTimeMillis(),
+            musicUri = musicUri,
+            musicGain = musicGain.coerceIn(0f, 2f)
         )
         snapshots[job.id] = snapshot
         jobs.add(0, job)
@@ -605,7 +609,8 @@ object ExportEngine {
                     context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
                     job.frameRateLabel.toIntOrNull(), !job.includeAudio,
                     job.trimStartMs, job.trimEndMs, job.speed,
-                    job.overlayText, job.overlaySize, job.overlayPosition
+                    job.overlayText, job.overlaySize, job.overlayPosition,
+                    job.musicUri, job.musicGain
                 ) { p ->
                     job.progress = p
                     if (totalFrames > 0) {
@@ -833,6 +838,8 @@ object ExportEngine {
         overlayText: String,
         overlaySize: Float,
         overlayPosition: Int,
+        musicUri: String,
+        musicGain: Float,
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
@@ -858,9 +865,31 @@ object ExportEngine {
             itemBuilder.setFrameRate(frameRate)
         }
         val item = itemBuilder.build()
-        return runTransformerExport(context, videoMime, bitrate, onProgress) {
-            it.start(item, output.absolutePath)
+        val starter: (Transformer) -> Unit
+        if (musicUri.isNotBlank()) {
+            val musicItem = EditedMediaItem.Builder(
+                MediaItem.Builder().setUri(Uri.parse(musicUri)).build()
+            ).setEffects(
+                Effects(
+                    listOf(GainAudioProcessor(musicGain.coerceIn(0f, 2f))),
+                    emptyList()
+                )
+            ).build()
+            val composition = Composition.Builder(
+                mutableListOf(
+                    EditedMediaItemSequence(listOf(item)),
+                    EditedMediaItemSequence(listOf(musicItem), true)
+                )
+            ).build()
+            starter = { transformer: Transformer ->
+                transformer.start(composition, output.absolutePath)
+            }
+        } else {
+            starter = { transformer: Transformer ->
+                transformer.start(item, output.absolutePath)
+            }
         }
+        return runTransformerExport(context, videoMime, bitrate, onProgress, starter)
     }
 
     private suspend fun runTransformerExport(
