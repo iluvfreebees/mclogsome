@@ -32,14 +32,14 @@
 
 ## Copied from the UNMCRAWSOME screen recording (1:1)
 
-- [x] Proxy cache: background transcode on editor open (H.264, max 1920px) with "Building proxy cache N%" overlay, cached per video — editor plays from the proxy while playing and switches back to the full-res source when paused (exports always render from full-res source)
+- [x] Proxy cache generation (Transformer transcode, cached per video) — superseded: preview now always plays the full-res source (max quality, no proxy switching/DRS), so the editor no longer builds proxies on open; generation kept for a future timeline-scrubbing path
 - [x] Output pills in the editor (BT.709 SDR / BT.709 / BT.2100 HLG / BT.2100 PQ), saved per video
 - [x] Compare button in the editor top bar (tap); hold-video peek at the original frame retained
 - [x] Triple-tap video cycles the letterbox background (black / white / grey)
 - [x] Separate Technical LUT repository in Settings + Technical LUT tab; applied before the creative LUT, own intensity, saved per video
 - [x] Settings depth: Storage (proxy cache size + clear), shader-cache toggle, Diagnostics (internal log, share/clear)
 - [x] Home entry cards: Timeline / LOG Gallery / Export Jobs (Timeline shows a roadmap dialog until that engine lands; Export Jobs opens the real queue & history)
-- [x] Aurora wave background behind the home/library (dim teal→purple ribbons, static)
+- [x] Aurora wave background behind the home/library (dim teal→purple ribbons; animated flowing version colour-sampled 1:1 from the reference recording)
 - [x] Dedicated Export page with full tuning: source info, output, codec/quality/bitrate slider, frame rate, resolution, audio keep/none, destination folder, editable file name, size estimate; live render stats (progress %, render fps, frames done/total, elapsed, ETA)
 - [x] Moving red/blue aurora waves behind the Export page
 - [ ] Proxy actually drives timeline scrubbing (lands with the timeline milestone)
@@ -69,7 +69,7 @@
 - [x] Timeline per-clip trim/speed UI (expand a clip) + split at midpoint; clip trim/speed captured from the editor session at add time and persisted per clip
 - [x] Bitrate "Source" copies the shot bitrate (probed via extractor/MediaStore size÷duration); Original = 100% of it, High/Medium/Low = 55/30/15%; Custom slider to 120Mbps
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
-- [x] Adaptive denoise quality (lighter taps/strength while playing, full quality paused + export); preview also uses dynamic resolution while playing
+- [x] Denoise quality tiers Light/Standard/Heavy for luma + colour (Heavy: 7×7 taps, wider sigma, stronger temporal; slower, cleaner); adaptive preview scaling + dynamic resolution removed — preview is always full quality (supersedes the earlier adaptive/DRS approach)
 - [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)
 - [ ] 10-bit HEVC / HDR (HLG/PQ) output — see research notes
 
