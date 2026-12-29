@@ -28,6 +28,7 @@
 - [x] Denoise/color-noise rework: temporal previous-frame blend (motion-masked, 3×3-averaged prev) + 5×5 bilateral luma + dedicated chroma blur — same shader in preview and export; queued exports auto-resume on launch
 - [x] Single-clip trim: dual-handle range bar under the seek bar, playback loops inside the trim, exports bake the clip (session + job persisted)
 - [x] Playback speed 0.25x–2x in the editor (detent at 1x), baked into exports via speed-changing audio/video effects; Share action on finished jobs
+- [x] Text overlay: caption text/size/position in the Export page, live preview over the video, baked in at export via CanvasOverlay
 
 ## Copied from the UNMCRAWSOME screen recording (1:1)
 
@@ -63,7 +64,7 @@
 
 ## Roadmap
 
-- [ ] Timeline editing: multi-clip stitch, split, text overlays, music (Opus/MP3/FLAC) — single-clip trim + speed done
+- [ ] Timeline editing: multi-clip stitch, split, music (Opus/MP3/FLAC) — single-clip trim + speed + text overlay done
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [ ] Adaptive denoise quality (live preview vs export pass)
 - [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)

@@ -2,6 +2,9 @@ package com.mclogsome.app
 
 import android.content.ContentValues
 import android.content.Context
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
@@ -14,6 +17,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
+import androidx.media3.effect.CanvasOverlay
+import androidx.media3.effect.OverlayEffect
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -58,6 +63,9 @@ class ExportJobState(
     val trimStartMs: Long,
     val trimEndMs: Long,
     val speed: Float,
+    val overlayText: String,
+    val overlaySize: Float,
+    val overlayPosition: Int,
     val createdAt: Long
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
@@ -204,6 +212,52 @@ internal fun resolutionShortEdgeCap(label: String): Int? = when (label) {
     else -> null
 }
 
+/** Bold white caption with a soft shadow, sized to the output frame. */
+private class TextCanvasOverlay(
+    private val text: String,
+    private val sizeScale: Float,
+    private val positionIndex: Int
+) : CanvasOverlay(true) {
+    override fun onDraw(canvas: Canvas, presentationTimeUs: Long) {
+        val w = canvas.width.toFloat()
+        val h = canvas.height.toFloat()
+        if (w <= 0f || h <= 0f || text.isBlank()) return
+        val lines = text.split("\n").filter { it.isNotBlank() }
+        if (lines.isEmpty()) return
+        val paint = Paint().apply {
+            isAntiAlias = true
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            color = android.graphics.Color.WHITE
+            textAlign = Paint.Align.CENTER
+            setShadowLayer(
+                h * 0.008f, 0f, h * 0.004f,
+                android.graphics.Color.argb(170, 0, 0, 0)
+            )
+        }
+        var textSize = w * 0.05f * sizeScale
+        paint.textSize = textSize
+        val maxW = w * 0.9f
+        var widest = lines.maxOf { paint.measureText(it) }
+        while (widest > maxW && textSize > 8f) {
+            textSize *= 0.92f
+            paint.textSize = textSize
+            widest = lines.maxOf { paint.measureText(it) }
+        }
+        val fm = paint.fontMetrics
+        val lineH = (fm.descent - fm.ascent) * 1.15f
+        val blockH = lineH * lines.size
+        var baseline = when (positionIndex) {
+            0 -> h * 0.08f - fm.ascent
+            1 -> (h - blockH) / 2f - fm.ascent
+            else -> h * 0.92f - fm.descent - lineH * (lines.size - 1)
+        }
+        lines.forEach { line ->
+            canvas.drawText(line, w / 2f, baseline, paint)
+            baseline += lineH
+        }
+    }
+}
+
 /**
  * Export queue + history ("Queue & history" like the reference app).
  * One render at a time; with manual queue processing on, jobs wait
@@ -253,6 +307,9 @@ object ExportEngine {
         trimStartMs: Long,
         trimEndMs: Long,
         speed: Float,
+        overlayText: String,
+        overlaySize: Float,
+        overlayPosition: Int,
         snapshot: GradeExportSnapshot
     ): ExportJobState {
         init(context)
@@ -271,6 +328,9 @@ object ExportEngine {
             trimStartMs = trimStartMs,
             trimEndMs = trimEndMs,
             speed = speed.coerceIn(0.25f, 2f),
+            overlayText = overlayText,
+            overlaySize = overlaySize.coerceIn(0.6f, 2.5f),
+            overlayPosition = overlayPosition.coerceIn(0, 2),
             createdAt = System.currentTimeMillis()
         )
         snapshots[job.id] = snapshot
@@ -359,7 +419,8 @@ object ExportEngine {
             val ok = exportVideo(
                 context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
                 job.frameRateLabel.toIntOrNull(), !job.includeAudio,
-                job.trimStartMs, job.trimEndMs, job.speed
+                job.trimStartMs, job.trimEndMs, job.speed,
+                job.overlayText, job.overlaySize, job.overlayPosition
             ) { p ->
                 job.progress = p
                 if (totalFrames > 0) {
@@ -464,6 +525,9 @@ object ExportEngine {
         clipStartMs: Long,
         clipEndMs: Long,
         speed: Float,
+        overlayText: String,
+        overlaySize: Float,
+        overlayPosition: Int,
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
@@ -479,6 +543,16 @@ object ExportEngine {
             mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
         }
         val mediaItem = mediaItemBuilder.build()
+        val videoEffects = mutableListOf<androidx.media3.common.Effect>(
+            GradeExportEffect(snapshot)
+        )
+        if (overlayText.isNotBlank()) {
+            videoEffects.add(
+                OverlayEffect(
+                    listOf(TextCanvasOverlay(overlayText, overlaySize, overlayPosition))
+                )
+            )
+        }
         val effects = if (speed < 0.99f || speed > 1.01f) {
             val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
                 override fun getSpeed(presentationTimeUs: Long): Float = speed
@@ -487,14 +561,12 @@ object ExportEngine {
                 ): Long = Long.MAX_VALUE / 4
             }
             val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
-            val audioProcessor = speedPair.first
-            val speedEffect = speedPair.second
             Effects(
-                listOf(audioProcessor),
-                listOf(GradeExportEffect(snapshot), speedEffect)
+                listOf(speedPair.first),
+                videoEffects + speedPair.second
             )
         } else {
-            Effects(emptyList(), listOf(GradeExportEffect(snapshot)))
+            Effects(emptyList(), videoEffects)
         }
         val itemBuilder = EditedMediaItem.Builder(mediaItem)
             .setEffects(effects)
@@ -633,6 +705,9 @@ object ExportEngine {
             o.put("trimStartMs", job.trimStartMs)
             o.put("trimEndMs", job.trimEndMs)
             o.put("speed", job.speed.toDouble())
+            o.put("overlayText", job.overlayText)
+            o.put("overlaySize", job.overlaySize.toDouble())
+            o.put("overlayPosition", job.overlayPosition)
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -668,6 +743,10 @@ object ExportEngine {
                     trimStartMs = o.optLong("trimStartMs", 0L),
                     trimEndMs = o.optLong("trimEndMs", 0L),
                     speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f),
+                    overlayText = o.optString("overlayText", ""),
+                    overlaySize = o.optDouble("overlaySize", 1.4).toFloat()
+                        .coerceIn(0.6f, 2.5f),
+                    overlayPosition = o.optInt("overlayPosition", 1).coerceIn(0, 2),
                     createdAt = o.optLong("createdAt", 0L)
                 ).apply {
                     status = runCatching {

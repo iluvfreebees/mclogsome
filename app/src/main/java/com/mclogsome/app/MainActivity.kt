@@ -148,6 +148,9 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -322,7 +325,10 @@ internal data class EditSession(
     val output: String = "BT.709 SDR",
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = 0L,
-    val speed: Float = 1f
+    val speed: Float = 1f,
+    val overlayText: String = "",
+    val overlaySize: Float = 1.4f,
+    val overlayPosition: Int = 1
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -440,7 +446,10 @@ internal fun loadSession(context: Context, videoUri: String): EditSession? {
             output = o.optString("output").ifEmpty { "BT.709 SDR" },
             trimStartMs = o.optLong("trimStartMs", 0L),
             trimEndMs = o.optLong("trimEndMs", 0L),
-            speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f)
+            speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f),
+            overlayText = o.optString("overlayText", ""),
+            overlaySize = o.optDouble("overlaySize", 1.4).toFloat().coerceIn(0.6f, 2.5f),
+            overlayPosition = o.optInt("overlayPosition", 1).coerceIn(0, 2)
         )
     } catch (e: Exception) {
         null
@@ -463,7 +472,10 @@ private fun saveSession(
     output: String = "BT.709 SDR",
     trimStartMs: Long = 0L,
     trimEndMs: Long = 0L,
-    speed: Float = 1f
+    speed: Float = 1f,
+    overlayText: String = "",
+    overlaySize: Float = 1.4f,
+    overlayPosition: Int = 1
 ) {
     val o = JSONObject()
     o.put("exposure", grade.exposure.toDouble())
@@ -535,6 +547,9 @@ private fun saveSession(
     o.put("trimStartMs", trimStartMs)
     o.put("trimEndMs", trimEndMs)
     o.put("speed", speed.toDouble())
+    o.put("overlayText", overlayText)
+    o.put("overlaySize", overlaySize.toDouble())
+    o.put("overlayPosition", overlayPosition)
     sessionPrefs(context).edit()
         .putString(sessionKey(videoUri), o.toString())
         .apply()
@@ -3107,6 +3122,15 @@ private fun EditorScreen(
     val speedState = remember(target.uri) {
         mutableStateOf(initialSession?.speed?.coerceIn(0.25f, 2f) ?: 1f)
     }
+    val overlayTextState = remember(target.uri) {
+        mutableStateOf(initialSession?.overlayText ?: "")
+    }
+    val overlaySizeState = remember(target.uri) {
+        mutableStateOf(initialSession?.overlaySize?.coerceIn(0.6f, 2.5f) ?: 1.4f)
+    }
+    val overlayPosState = remember(target.uri) {
+        mutableStateOf(initialSession?.overlayPosition?.coerceIn(0, 2) ?: 1)
+    }
     var techLutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.techLutUri?.let { Uri.parse(it) })
     }
@@ -3217,6 +3241,8 @@ private fun EditorScreen(
     val initialTrimStartSnapshot = trimStartState.value
     val initialTrimEndSnapshot = trimEndState.value
     val initialSpeedSnapshot = speedState.value
+    val initialOverlaySnapshot =
+        Triple(overlayTextState.value, overlaySizeState.value, overlayPosState.value)
     val initialOutputSnapshot = outputProfile
     val initialLutUriString = initialSession?.lutUri
     val initialTechLutUriString = initialSession?.techLutUri
@@ -3230,6 +3256,9 @@ private fun EditorScreen(
             trimStartState.value != initialTrimStartSnapshot ||
             trimEndState.value != initialTrimEndSnapshot ||
             speedState.value != initialSpeedSnapshot ||
+            Triple(
+                overlayTextState.value, overlaySizeState.value, overlayPosState.value
+            ) != initialOverlaySnapshot ||
             outputProfile != initialOutputSnapshot ||
             lutUri?.toString() != initialLutUriString ||
             techLutUri?.toString() != initialTechLutUriString
@@ -3243,7 +3272,10 @@ private fun EditorScreen(
                 output = outputProfile,
                 trimStartMs = trimStartState.value,
                 trimEndMs = trimEndState.value,
-                speed = speedState.value
+                speed = speedState.value,
+                overlayText = overlayTextState.value,
+                overlaySize = overlaySizeState.value,
+                overlayPosition = overlayPosState.value
             )
         }
     }
@@ -3297,7 +3329,10 @@ private fun EditorScreen(
                     cropState.value, hslState.value, colorGradeState.value, uri, lutName,
                     trimStartMs = trimStartState.value,
                     trimEndMs = trimEndState.value,
-                    speed = speedState.value
+                    speed = speedState.value,
+                    overlayText = overlayTextState.value,
+                    overlaySize = overlaySizeState.value,
+                    overlayPosition = overlayPosState.value
                 )
             }
         }
@@ -3658,6 +3693,41 @@ private fun EditorScreen(
                             },
                             modifier = Modifier.fillMaxSize()
                         )
+                        val overlayText = overlayTextState.value
+                        if (overlayText.isNotBlank()) {
+                            val fontSizeDp =
+                                this@BoxWithConstraints.maxWidth * 0.05f *
+                                    overlaySizeState.value
+                            val fontSize = with(LocalDensity.current) {
+                                fontSizeDp.toSp()
+                            }
+                            Text(
+                                text = overlayText,
+                                color = Color.White,
+                                fontWeight = FontWeight.Bold,
+                                fontSize = fontSize,
+                                lineHeight = fontSize * 1.15f,
+                                textAlign = TextAlign.Center,
+                                style = TextStyle(
+                                    shadow = Shadow(
+                                        color = Color.Black.copy(alpha = 0.55f),
+                                        offset = Offset(0f, 2f),
+                                        blurRadius = 6f
+                                    )
+                                ),
+                                maxLines = 3,
+                                modifier = Modifier
+                                    .align(
+                                        when (overlayPosState.value) {
+                                            0 -> Alignment.TopCenter
+                                            1 -> Alignment.Center
+                                            else -> Alignment.BottomCenter
+                                        }
+                                    )
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 24.dp, vertical = 30.dp)
+                            )
+                        }
                         val progress = proxyProgress
                         if (progress != null) {
                             Column(
@@ -3940,6 +4010,21 @@ private fun EditorScreen(
             defaultFileName = exportOutputFileName(target.name, outputProfile),
             manualQueue = manualQueueEnabled(context),
             currentJob = currentExportJob,
+            overlayText = overlayTextState.value,
+            onOverlayTextChange = { v ->
+                overlayTextState.value = v
+                maybeSaveSession(gradeState.value, curvesState.value)
+            },
+            overlaySize = overlaySizeState.value,
+            onOverlaySizeChange = { v ->
+                overlaySizeState.value = v
+                maybeSaveSession(gradeState.value, curvesState.value)
+            },
+            overlayPosition = overlayPosState.value,
+            onOverlayPositionChange = { v ->
+                overlayPosState.value = v
+                maybeSaveSession(gradeState.value, curvesState.value)
+            },
             onBack = { showExportPage = false },
             onExport = { fileName, frameRateLabel, includeAudio, bitrate ->
                 ExportEngine.enqueue(
@@ -3947,6 +4032,7 @@ private fun EditorScreen(
                     exportCodec, outputProfile, exportQuality, exportResolution,
                     frameRateLabel, includeAudio, bitrate,
                     trimStartState.value, trimEndState.value, speedState.value,
+                    overlayTextState.value, overlaySizeState.value, overlayPosState.value,
                     captureExportSnapshot()
                 )
             },
@@ -4087,6 +4173,12 @@ private fun ExportPage(
     defaultFileName: String,
     manualQueue: Boolean,
     currentJob: ExportJobState?,
+    overlayText: String,
+    onOverlayTextChange: (String) -> Unit,
+    overlaySize: Float,
+    onOverlaySizeChange: (Float) -> Unit,
+    overlayPosition: Int,
+    onOverlayPositionChange: (Int) -> Unit,
     onBack: () -> Unit,
     onExport: (
         fileName: String,
@@ -4277,6 +4369,42 @@ private fun ExportPage(
                     selected = audioLabel,
                     onSelect = { audioLabel = it }
                 )
+            }
+
+            ExportSectionHeader("Text overlay")
+            ExportCard {
+                OutlinedTextField(
+                    value = overlayText,
+                    onValueChange = onOverlayTextChange,
+                    label = { Text("Title / caption") },
+                    placeholder = { Text("Empty = no overlay") },
+                    singleLine = false,
+                    maxLines = 3,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (overlayText.isNotBlank()) {
+                    SliderRow(
+                        label = "Text size",
+                        value = overlaySize,
+                        valueRange = 0.6f..2.5f,
+                        resetValue = 1.4f,
+                        format = { "%.1fx".format(it) },
+                        onValueChange = onOverlaySizeChange
+                    )
+                    Text(
+                        text = "Position",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.padding(top = 14.dp)
+                    )
+                    Box(modifier = Modifier.padding(top = 8.dp)) {
+                        val positions = listOf("Top", "Center", "Bottom")
+                        ExportSegmentedRow(
+                            options = positions,
+                            selected = positions[overlayPosition.coerceIn(0, 2)],
+                            onSelect = { onOverlayPositionChange(positions.indexOf(it)) }
+                        )
+                    }
+                }
             }
 
             ExportSectionHeader("Destination")
