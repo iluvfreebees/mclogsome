@@ -174,6 +174,7 @@ private class GradeExportShaderProgram(
         uniform1f("uDenoise", u.denoise)
         uniform1f("uColorDenoise", u.colorDenoise)
         uniform1f("uDenoiseScale", 1f)
+        uniform1f("uDenoiseQuality", u.denoiseQuality)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)

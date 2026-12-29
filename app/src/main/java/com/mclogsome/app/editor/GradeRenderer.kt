@@ -422,6 +422,7 @@ class GradeRenderer(
         uniform1f("uDenoise", u.denoise)
         uniform1f("uColorDenoise", u.colorDenoise)
         uniform1f("uDenoiseScale", 1f)
+        uniform1f("uDenoiseQuality", u.denoiseQuality)
         uniform1f("uRotateUv", 0f)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
@@ -818,6 +819,7 @@ class GradeRenderer(
             uniform float uDenoiseRadius;
             uniform float uDownscale;
             uniform float uDenoiseScale;
+            uniform float uDenoiseQuality;
             uniform int uRotStep;
             uniform float uRotateUv;
 
@@ -922,24 +924,28 @@ class GradeRenderer(
                 return vec3(r, g, b);
             }
 
-            // 5x5 bilateral: spatial falloff x color-distance range
-            // kernel. The wider range sigma (40, was 90) matters in LOG
-            // shadows, where neighbouring noise pixels differ enough
-            // that a tight kernel refuses to average them.
+            // Bilateral luma denoise. Quality tiers: Light = 3x3 sparse,
+            // Standard = 5x5, Heavy = 7x7 denser taps + wider range
+            // sigma (slower, cleaner). Adaptive preview scale < 0.8
+            // drops back to 3x3.
             vec3 edgePreservingBlur(vec3 center, vec2 centerUv) {
+                int rad = uDenoiseQuality < 0.5 ? 1 :
+                    (uDenoiseQuality > 1.5 ? 3 : 2);
+                if (uDenoiseScale < 0.8) rad = min(rad, 1);
+                float stepScale = uDenoiseQuality < 0.5 ? 0.4 :
+                    (uDenoiseQuality > 1.5 ? 0.35 : 0.55);
+                float sigma = uDenoiseQuality > 1.5 ? 22.0 : 40.0;
+                float spatialK = uDenoiseQuality > 1.5 ? 0.12 : 0.22;
                 vec3 sum = center;
                 float wsum = 1.0;
-                for (int dx = -2; dx <= 2; dx++) {
-                    for (int dy = -2; dy <= 2; dy++) {
+                for (int dx = -3; dx <= 3; dx++) {
+                    for (int dy = -3; dy <= 3; dy++) {
+                        if (abs(dx) > rad || abs(dy) > rad) continue;
                         if (dx == 0 && dy == 0) continue;
-                        // Adaptive preview quality: drop the outer ring
-                        // (5x5 -> 3x3) while video is playing.
-                        if (uDenoiseScale < 0.8 &&
-                            (dx == -2 || dx == 2 || dy == -2 || dy == 2)) continue;
-                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius * 0.55);
+                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius * stepScale);
                         float dist = length(s - center);
-                        float spatial = exp(-float(dx * dx + dy * dy) * 0.22);
-                        float w = spatial * exp(-dist * dist * 40.0);
+                        float spatial = exp(-float(dx * dx + dy * dy) * spatialK);
+                        float w = spatial * exp(-dist * dist * sigma);
                         sum += s * w;
                         wsum += w;
                     }
@@ -947,27 +953,31 @@ class GradeRenderer(
                 return sum / wsum;
             }
 
-            // Strong chroma-only blur for color noise: averages Cb/Cr
-            // over a 5x5 neighborhood, stopped at luma edges so color
-            // bleeding across edges stays minimal. Luma untouched.
+            // Chroma-only blur for color noise: averages Cb/Cr over a
+            // neighborhood, stopped at luma edges so color bleeding
+            // across edges stays minimal. Luma untouched. Quality
+            // tiers widen the footprint/taps like the luma pass.
             vec3 chromaBlur(vec3 center, vec2 centerUv) {
                 vec3 centerYcc = toYcbcr(center);
                 vec2 chromaSum = centerYcc.yz;
                 float wsum = 1.0;
-                float stepPx = uDenoiseRadius * 1.5;
-                for (int dx = -2; dx <= 2; dx++) {
-                    for (int dy = -2; dy <= 2; dy++) {
+                int rad = uDenoiseQuality < 0.5 ? 1 :
+                    (uDenoiseQuality > 1.5 ? 3 : 2);
+                if (uDenoiseScale < 0.8) rad = min(rad, 1);
+                float stepScale = uDenoiseQuality < 0.5 ? 0.8 :
+                    (uDenoiseQuality > 1.5 ? 1.3 : 1.5);
+                float stepPx = uDenoiseRadius * stepScale;
+                float spatialK = uDenoiseQuality > 1.5 ? 0.10 : 0.18;
+                float lumaSigma = uDenoiseQuality > 1.5 ? 30.0 : 45.0;
+                for (int dx = -3; dx <= 3; dx++) {
+                    for (int dy = -3; dy <= 3; dy++) {
+                        if (abs(dx) > rad || abs(dy) > rad) continue;
                         if (dx == 0 && dy == 0) continue;
-                        if (uDenoiseScale < 0.8 &&
-                            (dx == -2 || dx == 2 || dy == -2 || dy == 2)) continue;
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * stepPx);
                         vec3 sYcc = toYcbcr(s);
                         float lumaDiff = abs(sYcc.x - centerYcc.x);
-                        float spatial = exp(-float(dx * dx + dy * dy) * 0.18);
-                        // Luma-edge stop only: weighting by chroma
-                        // difference would refuse to average exactly the
-                        // noisy pixels this pass exists to clean.
-                        float w = spatial * exp(-lumaDiff * lumaDiff * 45.0);
+                        float spatial = exp(-float(dx * dx + dy * dy) * spatialK);
+                        float w = spatial * exp(-lumaDiff * lumaDiff * lumaSigma);
                         chromaSum += sYcc.yz * w;
                         wsum += w;
                     }
@@ -1102,7 +1112,7 @@ class GradeRenderer(
                 // chroma blur (color noise). The bilateral blur also
                 // feeds the artistic blur effect.
                 if (uDenoise > 0.5 || uColorDenoise > 0.5 || uBlurFx > 0.5) {
-                    if (uHasPrev > 0.5 && (uDenoise > 0.5 || uColorDenoise > 0.5)) {
+                    if (uHasPrev > 0.5 && uDenoiseQuality > 0.5 && (uDenoise > 0.5 || uColorDenoise > 0.5)) {
                         vec3 curYcc = toYcbcr(color);
                         float dLuma = 1.0;
                         float dChroma = 1.0;
@@ -1134,25 +1144,25 @@ class GradeRenderer(
                         vec3 blended = curYcc;
                         if (uDenoise > 0.5) {
                             float tw = clamp(uDenoise / 100.0, 0.0, 1.0) *
-                                0.5 * (1.0 - motionL);
+                                (uDenoiseQuality > 1.5 ? 0.75 : 0.5) * (1.0 - motionL);
                             blended.x = mix(blended.x, prevYcc.x, tw);
                         }
                         if (uColorDenoise > 0.5) {
                             float tw = clamp(uColorDenoise / 100.0, 0.0, 1.0) *
-                                0.85 * (1.0 - motionC);
+                                (uDenoiseQuality > 1.5 ? 0.9 : 0.85) * (1.0 - motionC);
                             blended.yz = mix(blended.yz, prevYcc.yz, tw);
                         }
                         color = fromYcbcr(blended);
                     }
                     vec3 blurred = edgePreservingBlur(color, baseUv);
                     if (uDenoise > 0.5) {
-                        color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.85);
+                        color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * (uDenoiseQuality > 1.5 ? 0.92 : 0.85));
                     }
                     if (uColorDenoise > 0.5) {
                         vec3 chromaClean = chromaBlur(color, baseUv);
                         color = mix(
                             color, chromaClean,
-                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.95
+                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * (uDenoiseQuality > 1.5 ? 0.97 : 0.95)
                         );
                     }
                     if (uBlurFx > 0.5) {

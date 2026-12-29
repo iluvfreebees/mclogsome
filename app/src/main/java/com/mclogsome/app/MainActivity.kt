@@ -427,6 +427,7 @@ internal fun loadSession(context: Context, videoUri: String): EditSession? {
             hueShift = f("hueShift"),
             denoise = f("denoise"),
             colorDenoise = f("colorDenoise"),
+            denoiseQuality = f("denoiseQuality", 1f),
             sharpness = f("sharpness"),
             clarity = f("clarity"),
             texture = f("texture"),
@@ -553,6 +554,7 @@ private fun saveSession(
     o.put("hueShift", grade.hueShift.toDouble())
     o.put("denoise", grade.denoise.toDouble())
     o.put("colorDenoise", grade.colorDenoise.toDouble())
+    o.put("denoiseQuality", grade.denoiseQuality.toDouble())
     o.put("sharpness", grade.sharpness.toDouble())
     o.put("clarity", grade.clarity.toDouble())
     o.put("texture", grade.texture.toDouble())
@@ -2874,6 +2876,30 @@ private fun TempSliderRow(
 @Composable
 private fun DenoisePanel(gradeState: MutableState<GradeState>) {
     val grade = gradeState.value
+    Text(
+        text = "Quality",
+        style = MaterialTheme.typography.bodyMedium,
+        modifier = Modifier.padding(top = 12.dp)
+    )
+    Box(modifier = Modifier.padding(top = 8.dp)) {
+        val qualityNames = listOf("Light", "Standard", "Heavy")
+        ExportSegmentedRow(
+            options = qualityNames,
+            selected = qualityNames[grade.denoiseQuality.toInt().coerceIn(0, 2)],
+            onSelect = { selected ->
+                gradeState.value = gradeState.value.copy(
+                    denoiseQuality = qualityNames.indexOf(selected).toFloat()
+                )
+            }
+        )
+    }
+    Text(
+        text = "Applies to both Denoise and Color denoise. Heavy is " +
+            "slower and uses more power, especially at export.",
+        style = MaterialTheme.typography.bodySmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        modifier = Modifier.padding(top = 8.dp)
+    )
     SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
     SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
     Text(
