@@ -68,5 +68,15 @@
 - [x] Background music for timeline and single-clip exports: pick an audio file (Opus/MP3/FLAC…), loops underneath, volume 0–200%
 - [x] Timeline per-clip trim/speed UI (expand a clip) + split at midpoint; clip trim/speed captured from the editor session at add time and persisted per clip
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
-- [ ] Adaptive denoise quality (live preview vs export pass)
+- [x] Adaptive denoise quality (lighter taps/strength while playing, full quality paused + export); preview also uses dynamic resolution while playing
 - [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)
+- [ ] 10-bit HEVC / HDR (HLG/PQ) output — see research notes
+
+## Research notes
+
+HDR / 10-bit (checked against Media3 1.8.0 jars):
+- `Composition` has `HDR_MODE_KEEP_HDR`, `HDR_MODE_TONE_MAP_HDR_TO_SDR_USING_MEDIACODEC/OPEN_GL`, `HDR_MODE_EXPERIMENTAL_FORCE_INTERPRET_HDR_AS_SDR`; `Composition.Builder.setHdrMode(...)` selects it. `C.ColorTransfer` has BT2100 PQ/HLG constants; `ColorInfo` carries transfer/range/matrix.
+- Our grade shader ends with `clamp(color, 0.0, 1.0)` and LUTs expect 0..1 SDR — HDR needs that clamp removed plus an output transform (SDR→PQ/HLG OETF) at the end, and 16F render targets end-to-end.
+- Preview path caps at RGB888 (default GLSurfaceView EGL config + SurfaceTexture). True 10-bit preview needs an RGBA10 EGL config and half-float FBOs. On the A52s test device none of this is verifiable (SDR panel, 8-bit H.264 samples) — do this work on the S25+ with a real 10-bit DirectLog clip.
+- Encoder side: `VideoEncoderSettings.setEncodingProfileLevel` + HEVC Main10 capability query (`MediaCodecInfo.CodecCapabilities` profile levels, `COLOR_FormatYUV420Planar10` input) before promising 10-bit files.
+- Output pills (BT.2100 HLG/PQ) currently only tag file names/job metadata; wiring them to real transforms should land together with the above.
