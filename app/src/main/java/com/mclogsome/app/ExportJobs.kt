@@ -74,7 +74,8 @@ class ExportJobState(
     val overlayPosition: Int,
     val createdAt: Long,
     val kind: String = "single",
-    val clipsJson: String = ""
+    val clipsJson: String = "",
+    val musicUri: String = ""
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
     var progress by mutableStateOf(0)
@@ -267,6 +268,19 @@ internal fun saveTimelineClips(context: Context, clips: List<TimelineClip>) {
         .apply()
 }
 
+internal fun loadTimelineMusicUri(context: Context): String =
+    appPrefs(context).getString("timeline_music_uri", "") ?: ""
+
+internal fun loadTimelineMusicName(context: Context): String =
+    appPrefs(context).getString("timeline_music_name", "") ?: ""
+
+internal fun saveTimelineMusic(context: Context, uri: String, name: String) {
+    appPrefs(context).edit()
+        .putString("timeline_music_uri", uri)
+        .putString("timeline_music_name", name)
+        .apply()
+}
+
 internal fun resolutionShortEdgeCap(label: String): Int? = when (label) {
     "1440p" -> 1440
     "1080p" -> 1080
@@ -410,7 +424,8 @@ object ExportEngine {
         clips: List<TimelineClip>,
         codec: String,
         quality: String,
-        bitrate: Int
+        bitrate: Int,
+        musicUri: String = ""
     ): ExportJobState {
         init(context)
         val job = ExportJobState(
@@ -433,7 +448,8 @@ object ExportEngine {
             overlayPosition = 1,
             createdAt = System.currentTimeMillis(),
             kind = "timeline",
-            clipsJson = clipsToJson(clips)
+            clipsJson = clipsToJson(clips),
+            musicUri = musicUri
         )
         jobs.add(0, job)
         persist(context.applicationContext)
@@ -691,7 +707,14 @@ object ExportEngine {
                 .build()
             item
         }
-        val composition = Composition.Builder(EditedMediaItemSequence(items)).build()
+        val sequences = mutableListOf(EditedMediaItemSequence(items))
+        if (job.musicUri.isNotBlank()) {
+            val musicItem = EditedMediaItem.Builder(
+                MediaItem.Builder().setUri(Uri.parse(job.musicUri)).build()
+            ).build()
+            sequences.add(EditedMediaItemSequence(listOf(musicItem), true))
+        }
+        val composition = Composition.Builder(sequences).build()
         var totalFrames = 0
         var bitrate = job.bitrate
         var firstProbe: VideoProbe? = null
@@ -914,6 +937,7 @@ object ExportEngine {
             o.put("overlayPosition", job.overlayPosition)
             o.put("kind", job.kind)
             o.put("clipsJson", job.clipsJson)
+            o.put("musicUri", job.musicUri)
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -955,7 +979,8 @@ object ExportEngine {
                     overlayPosition = o.optInt("overlayPosition", 1).coerceIn(0, 2),
                     createdAt = o.optLong("createdAt", 0L),
                     kind = o.optString("kind", "single"),
-                    clipsJson = o.optString("clipsJson", "")
+                    clipsJson = o.optString("clipsJson", ""),
+                    musicUri = o.optString("musicUri", "")
                 ).apply {
                     status = runCatching {
                         ExportStatus.valueOf(o.optString("status", "QUEUED"))

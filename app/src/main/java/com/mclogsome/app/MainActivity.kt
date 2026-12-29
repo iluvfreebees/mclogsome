@@ -5299,6 +5299,26 @@ private fun TimelineScreen(
     }
     var codec by remember { mutableStateOf("HEVC") }
     var quality by remember { mutableStateOf("High") }
+    var musicUriStr by remember { mutableStateOf(loadTimelineMusicUri(context)) }
+    var musicName by remember { mutableStateOf(loadTimelineMusicName(context)) }
+    val musicPicker = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            val name = queryDisplayName(context, uri) ?: "Music track"
+            musicUriStr = uri.toString()
+            musicName = name
+            saveTimelineMusic(context, uri.toString(), name)
+        }
+    }
 
     val player = remember {
         androidx.media3.exoplayer.ExoPlayer.Builder(context).build()
@@ -5454,7 +5474,8 @@ private fun TimelineScreen(
                                 8_000_000
                             }
                             ExportEngine.enqueueTimeline(
-                                context, clips.toList(), codec, quality, bitrate
+                                context, clips.toList(), codec, quality, bitrate,
+                                musicUriStr
                             )
                         }
                     },
@@ -5474,6 +5495,60 @@ private fun TimelineScreen(
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold
                     )
+                }
+            }
+
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 6.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp)
+                    ) {
+                        Text(
+                            text = "Background music",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = if (musicUriStr.isBlank()) {
+                                "None — clip audio only"
+                            } else {
+                                "$musicName (loops)"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    if (musicUriStr.isBlank()) {
+                        TextButton(
+                            onClick = { musicPicker.launch(arrayOf("audio/*")) }
+                        ) {
+                            Text("Add")
+                        }
+                    } else {
+                        TextButton(
+                            onClick = {
+                                musicUriStr = ""
+                                musicName = ""
+                                saveTimelineMusic(context, "", "")
+                            }
+                        ) {
+                            Text("Remove")
+                        }
+                    }
                 }
             }
 
