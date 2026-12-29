@@ -1872,9 +1872,7 @@ private fun PlaybackControls(
     player: ExoPlayer,
     trimStartMs: Long = 0L,
     trimEndMs: Long = 0L,
-    onTrimChange: (Long, Long) -> Unit = { _, _ -> },
     speed: Float = 1f,
-    onSpeedChange: (Float) -> Unit = {},
     onPlayingChange: (Boolean) -> Unit = {}
 ) {
     var isPlaying by remember(player) { mutableStateOf(false) }
@@ -1959,22 +1957,6 @@ private fun PlaybackControls(
             modifier = Modifier.padding(start = 8.dp)
         )
     }
-        TrimRangeBar(
-            durationMs = durationMs,
-            startMs = trimStartMs,
-            endMs = trimEndMs,
-            onChange = onTrimChange
-        )
-        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
-            SliderRow(
-                label = "Speed",
-                value = speed,
-                valueRange = 0.25f..2f,
-                resetValue = 1f,
-                format = { "%.2fx".format(it) },
-                onValueChange = onSpeedChange
-            )
-        }
     }
 }
 
@@ -2139,7 +2121,8 @@ private fun LutPanel(
     onIntensityChange: (Float) -> Unit,
     onToggleFavorite: (Uri) -> Unit,
     onRemove: () -> Unit,
-    onApply: (Uri, String) -> Unit
+    onApply: (Uri, String) -> Unit,
+    isTechnical: Boolean = false
 ) {
     val context = LocalContext.current
     var view by remember(folders) { mutableStateOf<LutView>(LutView.Folders) }
@@ -2191,7 +2174,11 @@ private fun LutPanel(
             }
             if (folders.isEmpty()) {
                 Text(
-                    text = "No LUT folders yet. Add your LUT folders in Settings (gear icon on the home page) to browse them here.",
+                    text = if (isTechnical) {
+                        "No technical LUT folders yet. A technical (conversion) LUT turns flat LOG into a normal Rec.709 image first — e.g. Samsung Log to Rec709 — before any creative LUT is applied on top. Add folders in Settings (gear icon on the home page)."
+                    } else {
+                        "No LUT folders yet. Add your LUT folders in Settings (gear icon on the home page) to browse them here."
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 12.dp)
@@ -2769,7 +2756,15 @@ private fun DenoisePanel(gradeState: MutableState<GradeState>) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CropPanel(cropState: MutableState<CropState>) {
+private fun CropPanel(
+    cropState: MutableState<CropState>,
+    durationMs: Long = 0L,
+    trimStartMs: Long = 0L,
+    trimEndMs: Long = 0L,
+    onTrimChange: (Long, Long) -> Unit = { _, _ -> },
+    speed: Float = 1f,
+    onSpeedChange: (Float) -> Unit = {}
+) {
     val crop = cropState.value
     var customRatio by remember { mutableStateOf(1.78f) }
     Text(
@@ -2873,6 +2868,24 @@ private fun CropPanel(cropState: MutableState<CropState>) {
     ) { cropState.value = cropState.value.copy(zoom = it / 100f) }
     SliderRow("Pan X", crop.panX, -100f..100f) { cropState.value = cropState.value.copy(panX = it) }
     SliderRow("Pan Y", crop.panY, -100f..100f) { cropState.value = cropState.value.copy(panY = it) }
+
+    TrimRangeBar(
+        durationMs = durationMs,
+        startMs = trimStartMs,
+        endMs = trimEndMs,
+        onChange = onTrimChange
+    )
+    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+        SliderRow(
+            label = "Speed",
+            value = speed,
+            valueRange = 0.25f..2f,
+            resetValue = 1f,
+            format = { "%.2fx".format(it) },
+            onValueChange = onSpeedChange
+        )
+    }
+    Spacer(modifier = Modifier.height(12.dp))
 }
 
 @Composable
@@ -3253,6 +3266,9 @@ private fun EditorScreen(
     }
     val speedState = remember(target.uri) {
         mutableStateOf(initialSession?.speed?.coerceIn(0.25f, 2f) ?: 1f)
+    }
+    val editorProbe by produceState<VideoProbe?>(initialValue = null, target.uri) {
+        value = probeVideo(context, target.uri)
     }
     val overlayTextState = remember(target.uri) {
         mutableStateOf(initialSession?.overlayText ?: "")
@@ -3949,16 +3965,7 @@ private fun EditorScreen(
                 player = player,
                 trimStartMs = trimStartState.value,
                 trimEndMs = trimEndState.value,
-                onTrimChange = { s, e ->
-                    trimStartState.value = s
-                    trimEndState.value = e
-                    maybeSaveSession(gradeState.value, curvesState.value)
-                },
                 speed = speedState.value,
-                onSpeedChange = { v ->
-                    speedState.value = v
-                    maybeSaveSession(gradeState.value, curvesState.value)
-                },
                 onPlayingChange = { playing ->
                     renderer.previewPlaying = playing
                     renderer.previewDenoiseScale = if (playing) 0.55f else 1f
@@ -4134,6 +4141,7 @@ private fun EditorScreen(
                             onRemove = {
                                 if (isTech) techLutUri = null else lutUri = null
                             },
+                            isTechnical = isTech,
                             onApply = { uri, name ->
                                 if (isTech) {
                                     techLutUri = uri
@@ -4167,7 +4175,26 @@ private fun EditorScreen(
                             DenoisePanel(gradeState)
                         }
                         "Crop" -> {
-                            CropPanel(cropState)
+                            CropPanel(
+                                cropState = cropState,
+                                durationMs = editorProbe?.durationMs ?: 0L,
+                                trimStartMs = trimStartState.value,
+                                trimEndMs = trimEndState.value,
+                                onTrimChange = { s, e ->
+                                    trimStartState.value = s
+                                    trimEndState.value = e
+                                    maybeSaveSession(
+                                        gradeState.value, curvesState.value
+                                    )
+                                },
+                                speed = speedState.value,
+                                onSpeedChange = { v ->
+                                    speedState.value = v
+                                    maybeSaveSession(
+                                        gradeState.value, curvesState.value
+                                    )
+                                }
+                            )
                         }
                         "Effects" -> {
                             EffectsPanel(gradeState)
