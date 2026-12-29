@@ -1072,20 +1072,21 @@ private fun AuroraWavesBackground(
 }
 
 /**
- * Moving red/blue version used behind the Export page. The sine phase
- * travels continuously, so the ribbons appear to flow sideways while
- * the export options stay put.
+ * Moving version used behind the home/library and the Export page
+ * (same flowing ribbons, same recording-sampled teal-to-purple
+ * palette on both). The sine phase travels continuously, so the
+ * ribbons appear to flow sideways while content stays put.
  */
 @Composable
 private fun AnimatedAuroraWavesBackground(
     modifier: Modifier = Modifier,
     gradientColors: List<Color> = listOf(
-        Color(0xFF2563EB),
-        Color(0xFF1D4ED8),
-        Color(0xFF7C3AED),
-        Color(0xFFDC2626)
+        Color(0xFF126E6E),
+        Color(0xFF265F71),
+        Color(0xFF423266),
+        Color(0xFF5C2462)
     ),
-    alphaScale: Float = 1.35f
+    alphaScale: Float = 1.1f
 ) {
     val transition = rememberInfiniteTransition(label = "exportAuroraWaves")
     val phase by transition.animateFloat(
@@ -4727,7 +4728,12 @@ private fun ExportPage(
                     )
                 }
                 Text(
-                    text = "HEVC exports are 8-bit for now; 10-bit arrives with the HDR pipeline.",
+                    text = if (isHdrProfile(outputProfile)) {
+                        "${outputProfile} export: 10-bit HEVC (Main10) with " +
+                            "the matching output transform, tagged BT.2020."
+                    } else {
+                        "HEVC exports are 8-bit; pick BT.2100 HLG or PQ above for 10-bit HDR."
+                    },
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(top = 6.dp)
