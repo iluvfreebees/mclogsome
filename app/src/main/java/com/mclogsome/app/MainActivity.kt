@@ -4567,7 +4567,7 @@ private fun ExportPage(
     val effectiveBitrate = if (bitrateMode == "Source") {
         presetBitrate
     } else {
-        (bitrateMbps * 1_000_000f).toInt().coerceIn(500_000, 60_000_000)
+        (bitrateMbps * 1_000_000f).toInt().coerceIn(500_000, 200_000_000)
     }
     val durationSec = (probe?.durationMs ?: 0L) / 1000f
     val estMb = (((effectiveBitrate).toFloat() +
@@ -4668,7 +4668,7 @@ private fun ExportPage(
                             bitrateMode = mode
                             if (mode == "Custom") {
                                 bitrateMbps = (presetBitrate / 1_000_000f)
-                                    .coerceIn(1f, 60f)
+                                    .coerceIn(1f, 120f)
                             }
                         }
                     )
@@ -4677,8 +4677,8 @@ private fun ExportPage(
                     SliderRow(
                         label = "Custom bitrate",
                         value = bitrateMbps,
-                        valueRange = 1f..60f,
-                        resetValue = (presetBitrate / 1_000_000f).coerceIn(1f, 60f),
+                        valueRange = 1f..120f,
+                        resetValue = (presetBitrate / 1_000_000f).coerceIn(1f, 120f),
                         format = { "%.1f Mbps".format(it) },
                         onValueChange = { v -> bitrateMbps = v }
                     )

@@ -196,14 +196,14 @@ internal fun estimateBitrate(
         outH *= s
     }
     val bitsPerPixel = when (quality) {
-        "Original" -> 0.32f
-        "High" -> 0.22f
-        "Medium" -> 0.13f
-        else -> 0.07f
+        "Original" -> 0.85f
+        "High" -> 0.45f
+        "Medium" -> 0.20f
+        else -> 0.10f
     }
     val codecFactor = if (codec == "HEVC") 0.7f else 1f
     val raw = outW * outH * probe.fps.coerceIn(1f, 60f) * bitsPerPixel * codecFactor
-    return raw.toInt().coerceIn(500_000, 60_000_000)
+    return raw.toInt().coerceIn(500_000, 200_000_000)
 }
 
 internal fun loadExportFolderUri(context: Context): Uri? =
@@ -1062,10 +1062,10 @@ object ExportEngine {
             o.put("error", job.errorMessage ?: "")
             arr.put(o)
         }
-        // Keep the most recent 30 entries.
+        // Keep the most recent 30 entries (list is newest-first).
         val trimmed = JSONArray()
-        val keepFrom = maxOf(0, arr.length() - 30)
-        for (i in keepFrom until arr.length()) trimmed.put(arr.get(i))
+        val keepTo = minOf(30, arr.length())
+        for (i in 0 until keepTo) trimmed.put(arr.get(i))
         appPrefs(context).edit().putString("export_jobs_v1", trimmed.toString()).apply()
     }
 
