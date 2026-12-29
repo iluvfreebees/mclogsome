@@ -16,6 +16,7 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Log
+import android.widget.Toast
 import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -24,7 +25,12 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -57,12 +63,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.items as lazyColumnItems
 import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -80,6 +88,7 @@ import androidx.compose.material3.AssistChip
 import androidx.compose.material3.AssistChipDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -88,6 +97,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
@@ -156,6 +166,7 @@ import kotlin.coroutines.resume
 import com.mclogsome.app.editor.ColorGradeState
 import com.mclogsome.app.editor.ColorWheel
 import com.mclogsome.app.editor.CropState
+import com.mclogsome.app.editor.GradeExportSnapshot
 import com.mclogsome.app.editor.GradeRenderer
 
 import android.media.MediaFormat
@@ -234,7 +245,7 @@ private fun McLogsomeTheme(
 }
 
 /** Tiny in-memory diagnostics log, shareable from Settings. */
-private object AppLog {
+internal object AppLog {
     private val lines = ArrayDeque<String>()
 
     @Synchronized
@@ -252,7 +263,7 @@ private object AppLog {
     }
 }
 
-private fun appPrefs(context: Context): SharedPreferences =
+internal fun appPrefs(context: Context): SharedPreferences =
     context.getSharedPreferences("mclogsome_prefs", Context.MODE_PRIVATE)
 
 private fun sessionPrefs(context: Context): SharedPreferences =
@@ -292,7 +303,7 @@ private fun saveFavorites(context: Context, favorites: Set<String>) {
     appPrefs(context).edit().putStringSet("lut_favorites", favorites).apply()
 }
 
-private data class EditSession(
+internal data class EditSession(
     val grade: GradeState,
     val curves: Map<String, List<Offset>>,
     val lutUri: String?,
@@ -316,7 +327,7 @@ private fun clearSession(context: Context, videoUri: String) {
     sessionPrefs(context).edit().remove(sessionKey(videoUri)).apply()
 }
 
-private fun loadSession(context: Context, videoUri: String): EditSession? {
+internal fun loadSession(context: Context, videoUri: String): EditSession? {
     val raw = sessionPrefs(context).getString(sessionKey(videoUri), null) ?: return null
     return try {
         val o = JSONObject(raw)
@@ -798,7 +809,17 @@ private fun formatDuration(ms: Long): String {
     }
 }
 
-private fun loadRotation(context: Context, uri: Uri): Int {
+internal fun tintOf(wheel: ColorWheel): FloatArray {
+    val c = Color.hsv(
+        wheel.hue,
+        (wheel.saturation / 100f).coerceIn(0f, 1f),
+        1f
+    )
+    val strength = wheel.saturation / 100f
+    return floatArrayOf(c.red * strength, c.green * strength, c.blue * strength)
+}
+
+internal fun loadRotation(context: Context, uri: Uri): Int {
     val retriever = MediaMetadataRetriever()
     return try {
         retriever.setDataSource(context, uri)
@@ -841,11 +862,21 @@ private data class AuroraRibbon(
 /**
  * Dim aurora wave ribbons behind the home/library: teal on the left
  * flowing into purple/magenta on the right, soft edges faked with
- * expanded faint copies. Static (matches the reference), so no
- * continuous redraw cost while scrolling.
+ * expanded faint copies. Static by default (matches the reference), so
+ * no continuous redraw cost while scrolling.
  */
 @Composable
-private fun AuroraWavesBackground(modifier: Modifier = Modifier) {
+private fun AuroraWavesBackground(
+    modifier: Modifier = Modifier,
+    phase: Float = 0f,
+    gradientColors: List<Color> = listOf(
+        Color(0xFF0E7C86),
+        Color(0xFF175E6E),
+        Color(0xFF4E2A6E),
+        Color(0xFF6E1E56)
+    ),
+    alphaScale: Float = 1f
+) {
     Canvas(modifier = modifier) {
         val w = size.width
         val h = size.height
@@ -870,28 +901,37 @@ private fun AuroraWavesBackground(modifier: Modifier = Modifier) {
                 val thick = h * ribbon.thickness + growPx * 2f
                 val path = Path()
                 var x = 0f
-                path.moveTo(0f, waveTop(0f, ribbon.phase) - growPx)
+                path.moveTo(0f, waveTop(0f, ribbon.phase + phase) - growPx)
                 while (x < w) {
                     x = min(x + w / steps, w)
-                    path.lineTo(x, waveTop(x, ribbon.phase) - growPx)
+                    path.lineTo(x, waveTop(x, ribbon.phase + phase) - growPx)
                 }
                 var bx = w
-                path.lineTo(w, waveTop(w, ribbon.phase + 0.9f) + thick - growPx)
+                path.lineTo(
+                    w,
+                    waveTop(w, ribbon.phase + 0.9f + phase) + thick - growPx
+                )
                 while (bx > 0f) {
                     bx = max(bx - w / steps, 0f)
-                    path.lineTo(bx, waveTop(bx, ribbon.phase + 0.9f) + thick - growPx)
+                    path.lineTo(
+                        bx,
+                        waveTop(bx, ribbon.phase + 0.9f + phase) + thick - growPx
+                    )
                 }
                 path.close()
                 return path
             }
-            fun brushFor(scale: Float): Brush = Brush.horizontalGradient(
-                colors = listOf(
-                    Color(0xFF0E7C86).copy(alpha = ribbon.alpha * scale),
-                    Color(0xFF175E6E).copy(alpha = ribbon.alpha * 0.75f * scale),
-                    Color(0xFF4E2A6E).copy(alpha = ribbon.alpha * scale),
-                    Color(0xFF6E1E56).copy(alpha = ribbon.alpha * 0.85f * scale)
+            fun brushFor(scale: Float): Brush {
+                val factors = listOf(1f, 0.75f, 1f, 0.85f)
+                return Brush.horizontalGradient(
+                    colors = gradientColors.mapIndexed { index, baseColor ->
+                        baseColor.copy(
+                            alpha = ribbon.alpha * alphaScale *
+                                factors.getOrElse(index) { 1f } * scale
+                        )
+                    }
                 )
-            )
+            }
             // Soft edges: expanded, fainter copies under the main band.
             listOf(30.dp.toPx() to 0.22f, 16.dp.toPx() to 0.45f, 7.dp.toPx() to 0.7f)
                 .forEach { (grow, a) ->
@@ -900,6 +940,36 @@ private fun AuroraWavesBackground(modifier: Modifier = Modifier) {
             drawPath(ribbonPath(0f), brushFor(1f))
         }
     }
+}
+
+/**
+ * Moving red/blue version used behind the Export page. The sine phase
+ * travels continuously, so the ribbons appear to flow sideways while
+ * the export options stay put.
+ */
+@Composable
+private fun AnimatedAuroraWavesBackground(modifier: Modifier = Modifier) {
+    val transition = rememberInfiniteTransition(label = "exportAuroraWaves")
+    val phase by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 2f * PI.toFloat(),
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 9000, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "exportWavePhase"
+    )
+    AuroraWavesBackground(
+        modifier = modifier,
+        phase = phase,
+        gradientColors = listOf(
+            Color(0xFF2563EB),
+            Color(0xFF1D4ED8),
+            Color(0xFF7C3AED),
+            Color(0xFFDC2626)
+        ),
+        alphaScale = 1.35f
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -996,6 +1066,7 @@ private fun LibraryScreen(
     onAllow: () -> Unit,
     onImport: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenExportJobs: () -> Unit,
     onOpen: (EditorTarget) -> Unit
 ) {
     var homeInfo by remember { mutableStateOf<String?>(null) }
@@ -1097,7 +1168,7 @@ private fun LibraryScreen(
                     HomeEntryCards(
                         videoCount = videos.size,
                         onTimeline = { homeInfo = "Timeline" },
-                        onExportJobs = { homeInfo = "Export Jobs" }
+                        onExportJobs = onOpenExportJobs
                     )
                     Box(
                         modifier = Modifier
@@ -1119,7 +1190,7 @@ private fun LibraryScreen(
                     HomeEntryCards(
                         videoCount = videos.size,
                         onTimeline = { homeInfo = "Timeline" },
-                        onExportJobs = { homeInfo = "Export Jobs" }
+                        onExportJobs = onOpenExportJobs
                     )
                     Box(
                         modifier = Modifier
@@ -1150,7 +1221,7 @@ private fun LibraryScreen(
                         HomeEntryCards(
                             videoCount = videos.size,
                             onTimeline = { homeInfo = "Timeline" },
-                            onExportJobs = { homeInfo = "Export Jobs" }
+                            onExportJobs = onOpenExportJobs
                         )
                     }
                     items(videos, key = { it.id }) { video ->
@@ -1250,7 +1321,7 @@ private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
 }
 
 private val ToolTabs = listOf(
-    "Technical LUT", "LUT", "Light", "Color", "HSL", "Curves", "Detail", "Effects", "Denoise", "Crop"
+    "Technical LUT", "LUT", "Light", "Color", "HSL", "Curves", "Detail", "Effects", "Denoise", "Crop", "Export"
 )
 
 private val ToolIcons: Map<String, Int> = mapOf(
@@ -1263,7 +1334,8 @@ private val ToolIcons: Map<String, Int> = mapOf(
     "Detail" to R.drawable.ic_tab_detail,
     "Denoise" to R.drawable.ic_tab_denoise,
     "Crop" to R.drawable.ic_tab_crop,
-    "Effects" to R.drawable.ic_tab_effects
+    "Effects" to R.drawable.ic_tab_effects,
+    "Export" to R.drawable.ic_tab_export
 )
 
 @Composable
@@ -2807,7 +2879,8 @@ private fun CurvesPanel(
 private fun EditorScreen(
     target: EditorTarget,
     initialSession: EditSession?,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onOpenExportJobs: () -> Unit = {}
 ) {
     val context = LocalContext.current
     var selectedTab by remember { mutableStateOf(ToolTabs[0]) }
@@ -2854,10 +2927,15 @@ private fun EditorScreen(
     var lutName by remember(target.uri) { mutableStateOf<String?>(initialSession?.lutName) }
     var lutFolders by remember { mutableStateOf(loadLutFolders(context)) }
     var favorites by remember { mutableStateOf(loadFavorites(context)) }
-    var showExport by remember { mutableStateOf(false) }
-    var exportCodec by remember { mutableStateOf("HEVC 10-bit") }
+    var exportCodec by remember { mutableStateOf("HEVC") }
     var exportQuality by remember { mutableStateOf("Original") }
     var exportResolution by remember { mutableStateOf("Source") }
+    var exportFolderUri by remember { mutableStateOf(loadExportFolderUri(context)) }
+    var showExportPage by remember { mutableStateOf(false) }
+
+    BackHandler(enabled = showExportPage) {
+        showExportPage = false
+    }
     var showOriginal by remember { mutableStateOf(false) }
     val hapticFeedback = LocalHapticFeedback.current
     var lutData by remember { mutableStateOf<LutData?>(null) }
@@ -3009,6 +3087,52 @@ private fun EditorScreen(
         }
     }
 
+    val exportFolderLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            exportFolderUri = uri
+            saveExportFolderUri(context, uri)
+        }
+    }
+
+    fun captureExportSnapshot(): GradeExportSnapshot {
+        val crop = cropState.value
+        val hsl = hslState.value
+        val cg = colorGradeState.value
+        return GradeExportSnapshot(
+            uniforms = gradeState.value.toUniforms(),
+            curveBytes = buildCurveTextureBytes(curvesState.value),
+            lutData = lutData,
+            techLutData = techLutData,
+            techIntensity = (techIntensityState.value / 100f).coerceIn(0f, 1f),
+            tintShadow = tintOf(cg.shadows),
+            tintMid = tintOf(cg.midtones),
+            tintHigh = tintOf(cg.highlights),
+            gradeLumShadow = cg.shadows.luminance,
+            gradeLumMid = cg.midtones.luminance,
+            gradeLumHigh = cg.highlights.luminance,
+            hslHue = hsl.hue.toFloatArray(),
+            hslSat = hsl.saturation.toFloatArray(),
+            hslLum = hsl.luminance.toFloatArray(),
+            cropZoom = crop.zoom,
+            cropPanX = crop.panX / 100f,
+            cropPanY = crop.panY / 100f,
+            cropFit = if (crop.fit) 1f else 0f,
+            outputAspect = crop.aspect,
+            shortEdgeCap = resolutionShortEdgeCap(exportResolution)
+        )
+    }
+
     val lutPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -3055,15 +3179,6 @@ private fun EditorScreen(
     }
     LaunchedEffect(colorGradeState.value) {
         val cg = colorGradeState.value
-        fun tintOf(wheel: com.mclogsome.app.editor.ColorWheel): FloatArray {
-            val c = Color.hsv(
-                wheel.hue,
-                (wheel.saturation / 100f).coerceIn(0f, 1f),
-                1f
-            )
-            val strength = wheel.saturation / 100f
-            return floatArrayOf(c.red * strength, c.green * strength, c.blue * strength)
-        }
         renderer.tintShadow = tintOf(cg.shadows)
         renderer.tintMid = tintOf(cg.midtones)
         renderer.tintHigh = tintOf(cg.highlights)
@@ -3151,113 +3266,6 @@ private fun EditorScreen(
         proxyProgress = null
     }
 
-    if (showExport) {
-        ModalBottomSheet(
-            onDismissRequest = { showExport = false },
-            sheetState = rememberModalBottomSheetState()
-        ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 24.dp, vertical = 8.dp)
-                    .padding(bottom = 24.dp)
-            ) {
-                Text(
-                    text = "Export",
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Bold
-                )
-                Text(
-                    text = "Codec",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 20.dp)
-                )
-                Row(
-                    modifier = Modifier.padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("HEVC 10-bit", "H.264").forEach { codec ->
-                        AssistChip(
-                            onClick = { exportCodec = codec },
-                            label = { Text(codec) },
-                            colors = if (codec == exportCodec) {
-                                AssistChipDefaults.assistChipColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    labelColor = MaterialTheme.colorScheme.onPrimary
-                                )
-                            } else {
-                                AssistChipDefaults.assistChipColors()
-                            }
-                        )
-                    }
-                }
-                Text(
-                    text = "Quality",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 20.dp)
-                )
-                Row(
-                    modifier = Modifier.padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("Original", "High", "Medium", "Low").forEach { quality ->
-                        AssistChip(
-                            onClick = { exportQuality = quality },
-                            label = { Text(quality) },
-                            colors = if (quality == exportQuality) {
-                                AssistChipDefaults.assistChipColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    labelColor = MaterialTheme.colorScheme.onPrimary
-                                )
-                            } else {
-                                AssistChipDefaults.assistChipColors()
-                            }
-                        )
-                    }
-                }
-                Text(
-                    text = "Resolution",
-                    style = MaterialTheme.typography.bodyMedium,
-                    modifier = Modifier.padding(top = 20.dp)
-                )
-                Row(
-                    modifier = Modifier.padding(top = 8.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    listOf("Source", "1440p", "1080p", "720p").forEach { resolution ->
-                        AssistChip(
-                            onClick = { exportResolution = resolution },
-                            label = { Text(resolution) },
-                            colors = if (resolution == exportResolution) {
-                                AssistChipDefaults.assistChipColors(
-                                    containerColor = MaterialTheme.colorScheme.primary,
-                                    labelColor = MaterialTheme.colorScheme.onPrimary
-                                )
-                            } else {
-                                AssistChipDefaults.assistChipColors()
-                            }
-                        )
-                    }
-                }
-                Button(
-                    onClick = {},
-                    enabled = false,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(top = 24.dp)
-                ) {
-                    Text("Render video")
-                }
-                Text(
-                    text = "Rendering engine arrives in the next milestone — your grade, LUT and timeline will be baked into the export.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 8.dp)
-                )
-            }
-        }
-    }
-
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -3291,7 +3299,7 @@ private fun EditorScreen(
                             }
                         )
                     }
-                    TextButton(onClick = { showExport = true }) {
+                    TextButton(onClick = { showExportPage = true }) {
                         Text("Export")
                     }
                 }
@@ -3525,7 +3533,9 @@ private fun EditorScreen(
                         icon = ToolIcons[tab] ?: R.drawable.ic_tab_effects,
                         selected = tab == selectedTab,
                         onClick = {
-                            if (tab == selectedTab) {
+                            if (tab == "Export") {
+                                showExportPage = true
+                            } else if (tab == selectedTab) {
                                 controlsExpanded = !controlsExpanded
                             } else {
                                 selectedTab = tab
@@ -3675,6 +3685,533 @@ private fun EditorScreen(
             }
         }
     }
+
+    val currentExportJob = ExportEngine.jobs.firstOrNull {
+        it.videoUri == target.uri.toString() &&
+            (it.status == ExportStatus.QUEUED || it.status == ExportStatus.RENDERING)
+    }
+    if (showExportPage) {
+        ExportPage(
+            targetName = target.name,
+            targetUri = target.uri,
+            targetWidth = target.width,
+            targetHeight = target.height,
+            outputProfile = outputProfile,
+            onOutputChange = { outputProfile = it },
+            codec = exportCodec,
+            onCodecChange = { exportCodec = it },
+            quality = exportQuality,
+            onQualityChange = { exportQuality = it },
+            resolution = exportResolution,
+            onResolutionChange = { exportResolution = it },
+            folderLabel = exportFolderUri?.let { treeDisplayName(it) }
+                ?: "Default (Movies/McLogsome)",
+            onPickFolder = { exportFolderLauncher.launch(null) },
+            defaultFileName = exportOutputFileName(target.name, outputProfile),
+            manualQueue = manualQueueEnabled(context),
+            currentJob = currentExportJob,
+            onBack = { showExportPage = false },
+            onExport = { fileName, frameRateLabel, includeAudio, bitrate ->
+                ExportEngine.enqueue(
+                    context, target.uri, target.name, fileName,
+                    exportCodec, outputProfile, exportQuality, exportResolution,
+                    frameRateLabel, includeAudio, bitrate,
+                    captureExportSnapshot()
+                )
+            },
+            onCancelJob = { ExportEngine.cancelJob(it) },
+            onViewJobs = onOpenExportJobs
+        )
+    }
+}
+
+internal fun exportOutputFileName(sourceName: String, outputProfile: String): String {
+    val base = sourceName
+        .removeSuffix(".mp4")
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .ifEmpty { "video" }
+    val tag = when (outputProfile) {
+        "BT.709" -> "709"
+        "BT.2100 HLG" -> "HLG"
+        "BT.2100 PQ" -> "PQ"
+        else -> "709SDR"
+    }
+    return base + "_McLogsome_" + tag + ".mp4"
+}
+
+@Composable
+private fun ExportSegmentedRow(
+    options: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(50))
+            .background(MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        options.forEach { option ->
+            val isSelected = option == selected
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(50))
+                    .background(
+                        if (isSelected) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            Color.Transparent
+                        }
+                    )
+                    .clickable { onSelect(option) }
+                    .padding(vertical = 9.dp, horizontal = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = option,
+                    color = if (isSelected) {
+                        MaterialTheme.colorScheme.onPrimary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportSectionHeader(text: String) {
+    Text(
+        text = text,
+        color = MaterialTheme.colorScheme.primary,
+        style = MaterialTheme.typography.titleSmall,
+        fontWeight = FontWeight.Bold,
+        modifier = Modifier.padding(top = 20.dp)
+    )
+}
+
+@Composable
+private fun ExportCard(content: @Composable () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 10.dp)
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            content()
+        }
+    }
+}
+
+private fun formatClock(totalSec: Float): String {
+    val sec = totalSec.toInt().coerceAtLeast(0)
+    val m = sec / 60
+    val s = sec % 60
+    return if (m > 0) "$m:${s.toString().padStart(2, '0')}" else "${s}s"
+}
+
+@Composable
+private fun ExportStat(label: String, value: String) {
+    Column {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExportPage(
+    targetName: String,
+    targetUri: Uri,
+    targetWidth: Int,
+    targetHeight: Int,
+    outputProfile: String,
+    onOutputChange: (String) -> Unit,
+    codec: String,
+    onCodecChange: (String) -> Unit,
+    quality: String,
+    onQualityChange: (String) -> Unit,
+    resolution: String,
+    onResolutionChange: (String) -> Unit,
+    folderLabel: String,
+    onPickFolder: () -> Unit,
+    defaultFileName: String,
+    manualQueue: Boolean,
+    currentJob: ExportJobState?,
+    onBack: () -> Unit,
+    onExport: (
+        fileName: String,
+        frameRateLabel: String,
+        includeAudio: Boolean,
+        bitrate: Int
+    ) -> Unit,
+    onCancelJob: (String) -> Unit,
+    onViewJobs: () -> Unit
+) {
+    val context = LocalContext.current
+    val probe by produceState<VideoProbe?>(initialValue = null, targetUri) {
+        value = probeVideo(context, targetUri)
+    }
+    var frameRateLabel by remember(targetUri) { mutableStateOf("Source") }
+    var audioLabel by remember(targetUri) { mutableStateOf("Keep audio") }
+    var fileName by remember(targetUri, defaultFileName) {
+        mutableStateOf(defaultFileName)
+    }
+    var bitrateMbps by remember(targetUri) { mutableStateOf(8f) }
+    var bitrateMode by remember(targetUri) { mutableStateOf("Source") }
+
+    val presetBitrate = probe?.let { estimateBitrate(it, codec, quality, resolution) }
+        ?: 8_000_000
+    val effectiveBitrate = if (bitrateMode == "Source") {
+        presetBitrate
+    } else {
+        (bitrateMbps * 1_000_000f).toInt().coerceIn(500_000, 60_000_000)
+    }
+    val durationSec = (probe?.durationMs ?: 0L) / 1000f
+    val estMb = (((effectiveBitrate).toFloat() +
+        if (audioLabel == "Keep audio") 256_000f else 0f) * durationSec / 8_000_000f)
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Export") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to editor"
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            AnimatedAuroraWavesBackground(modifier = Modifier.fillMaxSize())
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp)
+        ) {
+            ExportSectionHeader("Source")
+            ExportCard {
+                Text(
+                    text = targetName,
+                    style = MaterialTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                val p = probe
+                Text(
+                    text = if (p != null) {
+                        val dw = if (p.rotation == 90 || p.rotation == 270) p.height else p.width
+                        val dh = if (p.rotation == 90 || p.rotation == 270) p.width else p.height
+                        "$dw×$dh • ${"%.0f".format(p.fps)} fps • ${formatDuration(p.durationMs)}"
+                    } else if (targetWidth > 0 && targetHeight > 0) {
+                        "$targetWidth×$targetHeight"
+                    } else {
+                        " "
+                    },
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+
+            ExportSectionHeader("Output")
+            ExportCard {
+                ExportSegmentedRow(
+                    options = listOf("BT.709 SDR", "BT.709", "BT.2100 HLG", "BT.2100 PQ"),
+                    selected = outputProfile,
+                    onSelect = onOutputChange
+                )
+            }
+
+            ExportSectionHeader("Codec")
+            ExportCard {
+                ExportSegmentedRow(
+                    options = listOf("H.264", "HEVC"),
+                    selected = codec,
+                    onSelect = onCodecChange
+                )
+                Text(
+                    text = "Quality",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 14.dp)
+                )
+                Box(modifier = Modifier.padding(top = 8.dp)) {
+                    ExportSegmentedRow(
+                        options = listOf("Original", "High", "Medium", "Low"),
+                        selected = quality,
+                        onSelect = onQualityChange
+                    )
+                }
+                Text(
+                    text = "Bitrate",
+                    style = MaterialTheme.typography.bodyMedium,
+                    modifier = Modifier.padding(top = 14.dp)
+                )
+                Box(modifier = Modifier.padding(top = 8.dp)) {
+                    ExportSegmentedRow(
+                        options = listOf("Source", "Custom"),
+                        selected = bitrateMode,
+                        onSelect = { mode ->
+                            bitrateMode = mode
+                            if (mode == "Custom") {
+                                bitrateMbps = (presetBitrate / 1_000_000f)
+                                    .coerceIn(1f, 60f)
+                            }
+                        }
+                    )
+                }
+                if (bitrateMode == "Custom") {
+                    SliderRow(
+                        label = "Custom bitrate",
+                        value = bitrateMbps,
+                        valueRange = 1f..60f,
+                        resetValue = (presetBitrate / 1_000_000f).coerceIn(1f, 60f),
+                        format = { "%.1f Mbps".format(it) },
+                        onValueChange = { v -> bitrateMbps = v }
+                    )
+                } else {
+                    Text(
+                        text = "≈ ${"%.1f".format(presetBitrate / 1_000_000f)} Mbps " +
+                            "from Quality / Codec / Resolution",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp)
+                    )
+                }
+                Text(
+                    text = "HEVC exports are 8-bit for now; 10-bit arrives with the HDR pipeline.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 6.dp)
+                )
+            }
+
+            ExportSectionHeader("Frame rate")
+            ExportCard {
+                ExportSegmentedRow(
+                    options = listOf("Source", "24", "30", "60"),
+                    selected = frameRateLabel,
+                    onSelect = { frameRateLabel = it }
+                )
+            }
+
+            ExportSectionHeader("Resolution")
+            ExportCard {
+                ExportSegmentedRow(
+                    options = listOf("Source", "1440p", "1080p", "720p"),
+                    selected = resolution,
+                    onSelect = onResolutionChange
+                )
+                Text(
+                    text = "Your editor crop/aspect is always applied on top.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+            }
+
+            ExportSectionHeader("Audio")
+            ExportCard {
+                ExportSegmentedRow(
+                    options = listOf("Keep audio", "No audio"),
+                    selected = audioLabel,
+                    onSelect = { audioLabel = it }
+                )
+            }
+
+            ExportSectionHeader("Destination")
+            ExportCard {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_settings_folder),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 12.dp)
+                    ) {
+                        Text(
+                            text = "Video Export Folder",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = folderLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                    TextButton(onClick = onPickFolder) {
+                        Text("Change")
+                    }
+                }
+                OutlinedTextField(
+                    value = fileName,
+                    onValueChange = { fileName = it },
+                    label = { Text("File name") },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                )
+            }
+
+            val job = currentJob
+            if (job != null) {
+                ExportSectionHeader("Export")
+                ExportCard {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (job.status == ExportStatus.RENDERING) {
+                                "Rendering… ${job.progress}%"
+                            } else {
+                                "Queued"
+                            },
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier.weight(1f)
+                        )
+                        TextButton(onClick = { onCancelJob(job.id) }) {
+                            Text("Cancel")
+                        }
+                    }
+                    LinearProgressIndicator(
+                        progress = { job.progress / 100f },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 10.dp)
+                    )
+                    if (job.status == ExportStatus.RENDERING) {
+                        val elapsedSec = if (job.startedAtMs > 0) {
+                            (System.currentTimeMillis() - job.startedAtMs) / 1000f
+                        } else {
+                            0f
+                        }
+                        val etaSec = if (job.renderFps > 0.5f && job.framesTotal > 0) {
+                            (job.framesTotal - job.framesDone) / job.renderFps
+                        } else {
+                            0f
+                        }
+                        Row(
+                            modifier = Modifier.padding(top = 14.dp),
+                            horizontalArrangement = Arrangement.spacedBy(28.dp)
+                        ) {
+                            ExportStat(
+                                label = "Render speed",
+                                value = if (job.renderFps > 0.5f) {
+                                    "≈ ${job.renderFps.roundToInt()} fps"
+                                } else {
+                                    "— fps"
+                                }
+                            )
+                            ExportStat(
+                                label = "Frames",
+                                value = if (job.framesTotal > 0) {
+                                    "${job.framesDone} / ${job.framesTotal}"
+                                } else {
+                                    "—"
+                                }
+                            )
+                            ExportStat(
+                                label = "Elapsed",
+                                value = formatClock(elapsedSec)
+                            )
+                            if (etaSec > 0f) {
+                                ExportStat(
+                                    label = "ETA",
+                                    value = formatClock(etaSec)
+                                )
+                            }
+                        }
+                    }
+                    TextButton(onClick = onViewJobs) {
+                        Text("View in Export Jobs")
+                    }
+                }
+            } else {
+                Button(
+                    onClick = {
+                        val base = fileName
+                            .removeSuffix(".mp4")
+                            .replace(Regex("[^A-Za-z0-9._-]"), "_")
+                            .ifEmpty { defaultFileName.removeSuffix(".mp4") }
+                        onExport(
+                            base + ".mp4",
+                            frameRateLabel,
+                            audioLabel == "Keep audio",
+                            effectiveBitrate
+                        )
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 24.dp)
+                        .height(52.dp)
+                ) {
+                    Text(
+                        text = if (manualQueue) "Add to queue" else "Export",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                Text(
+                    text = "≈ ${"%.1f".format(estMb)} MB • $codec • $resolution • " +
+                        "${if (frameRateLabel == "Source") "source fps" else "$frameRateLabel fps"}" +
+                        (if (manualQueue) {
+                            "\nManual queue processing is on: the job waits until you press Process in Export Jobs."
+                        } else {
+                            "\nBakes in your grade, LUTs and crop."
+                        }),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
+                TextButton(onClick = onViewJobs) {
+                    Text("View Export Jobs")
+                }
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+        }
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -3683,6 +4220,8 @@ private fun SettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var folders by remember { mutableStateOf(loadLutFolders(context)) }
     var techFolders by remember { mutableStateOf(loadTechLutFolders(context)) }
+    var exportFolderUri by remember { mutableStateOf(loadExportFolderUri(context)) }
+    var manualQueueOn by remember { mutableStateOf(manualQueueEnabled(context)) }
     var shaderCacheOn by remember { mutableStateOf(shaderCacheEnabled(context)) }
     var proxyUsage by remember { mutableStateOf(cacheDirUsage(proxyDir(context))) }
     var logCount by remember { mutableStateOf(AppLog.snapshot().size) }
@@ -3725,6 +4264,24 @@ private fun SettingsScreen(onBack: () -> Unit) {
                 techFolders = techFolders + uri
                 saveTechLutFolders(context, techFolders)
             }
+        }
+    }
+
+    val exportTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                        Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            exportFolderUri = uri
+            saveExportFolderUri(context, uri)
         }
     }
 
@@ -3835,6 +4392,125 @@ private fun SettingsScreen(onBack: () -> Unit) {
                             )
                         } else {
                             AssistChipDefaults.assistChipColors()
+                        }
+                    )
+                }
+            }
+
+            Text(
+                text = "Export Locations",
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_settings_folder),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 14.dp)
+                        ) {
+                            Text(
+                                text = "Video Export Folder",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = exportFolderUri?.let { treeDisplayName(it) }
+                                    ?: "Default (Movies/McLogsome)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        IconButton(onClick = { exportTreeLauncher.launch(null) }) {
+                            Icon(
+                                painter = painterResource(R.drawable.ic_settings_folder),
+                                contentDescription = "Choose export folder",
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                    }
+                    if (exportFolderUri != null) {
+                        TextButton(
+                            onClick = {
+                                exportFolderUri = null
+                                saveExportFolderUri(context, null)
+                            },
+                            modifier = Modifier.padding(start = 12.dp)
+                        ) {
+                            Text("Use default (Movies/McLogsome)")
+                        }
+                    }
+                }
+            }
+
+            Text(
+                text = "Export Queue",
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        painter = painterResource(R.drawable.ic_home_jobs),
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(26.dp)
+                    )
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(start = 14.dp, end = 12.dp)
+                    ) {
+                        Text(
+                            text = "Manual Queue Processing",
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        Text(
+                            text = "When enabled, exports stay queued until you press Process in Jobs.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(top = 2.dp)
+                        )
+                    }
+                    Switch(
+                        checked = manualQueueOn,
+                        onCheckedChange = { v ->
+                            manualQueueOn = v
+                            saveManualQueueEnabled(context, v)
+                            AppLog.add("manual queue ${if (v) "on" else "off"}")
+                            logCount = AppLog.snapshot().size
                         }
                     )
                 }
@@ -4118,6 +4794,232 @@ private fun SettingsScreen(onBack: () -> Unit) {
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ExportJobsScreen(onBack: () -> Unit) {
+    val context = LocalContext.current
+    val jobs = ExportEngine.jobs
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                title = { Text("Export Jobs") },
+                navigationIcon = {
+                    IconButton(onClick = onBack) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Back to videos"
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            if (ExportEngine.hasQueued()) {
+                Button(
+                    onClick = {
+                        ExportEngine.init(context)
+                        ExportEngine.processQueue()
+                    },
+                    shape = RoundedCornerShape(16.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = MaterialTheme.colorScheme.onPrimary
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                        .height(52.dp)
+                ) {
+                    Text(
+                        text = "Process queue",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+            if (jobs.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(24.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "No exports yet. Grade a video, then tap Export in the editor.",
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            } else {
+                LazyColumn(
+                    contentPadding = PaddingValues(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    lazyColumnItems(jobs, key = { it.id }) { job ->
+                        ExportJobCard(job)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ExportJobCard(job: ExportJobState) {
+    val context = LocalContext.current
+    val thumb by produceState<Bitmap?>(initialValue = null, job.videoUri) {
+        value = try {
+            withContext(Dispatchers.IO) {
+                context.contentResolver.loadThumbnail(
+                    Uri.parse(job.videoUri), Size(240, 240), null
+                )
+            }
+        } catch (e: Exception) {
+            null
+        }
+    }
+    val dateText = java.text.SimpleDateFormat(
+        "d MMM, HH:mm", java.util.Locale.US
+    ).format(java.util.Date(job.createdAt))
+    val (statusLabel, statusColor) = when (job.status) {
+        ExportStatus.QUEUED -> "Queued" to MaterialTheme.colorScheme.onSurfaceVariant
+        ExportStatus.RENDERING -> ("Rendering ${job.progress}%" +
+            if (job.renderFps > 0.5f) " • ≈${job.renderFps.roundToInt()} fps" else "") to
+            MaterialTheme.colorScheme.primary
+        ExportStatus.DONE -> "Done" to Color(0xFF7BE8A0)
+        ExportStatus.FAILED -> "Failed" to MaterialTheme.colorScheme.error
+        ExportStatus.CANCELLED -> "Cancelled" to MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(24.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(14.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .width(84.dp)
+                        .height(56.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(MaterialTheme.colorScheme.surfaceVariant)
+                ) {
+                    val bmp = thumb
+                    if (bmp != null) {
+                        Image(
+                            bitmap = bmp.asImageBitmap(),
+                            contentDescription = null,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(start = 12.dp)
+                ) {
+                    Text(
+                        text = job.outputName,
+                        style = MaterialTheme.typography.bodyLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "${job.codec} • ${job.resolution} • ${job.outputProfile}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 2.dp)
+                    )
+                    Text(
+                        text = dateText,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            if (job.status == ExportStatus.RENDERING) {
+                LinearProgressIndicator(
+                    progress = { job.progress / 100f },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 12.dp)
+                )
+            }
+            Row(
+                modifier = Modifier.padding(top = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = statusLabel,
+                    color = statusColor,
+                    style = MaterialTheme.typography.labelLarge,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f)
+                )
+                when (job.status) {
+                    ExportStatus.RENDERING, ExportStatus.QUEUED -> {
+                        TextButton(onClick = { ExportEngine.cancelJob(job.id) }) {
+                            Text("Cancel")
+                        }
+                    }
+                    ExportStatus.DONE -> {
+                        TextButton(
+                            onClick = {
+                                val dest = job.destUri
+                                if (dest != null) {
+                                    val intent = Intent(Intent.ACTION_VIEW).apply {
+                                        setDataAndType(Uri.parse(dest), "video/mp4")
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    try {
+                                        context.startActivity(intent)
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "No app found to open the export.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Open")
+                        }
+                        TextButton(onClick = { ExportEngine.deleteJob(job.id) }) {
+                            Text("Remove")
+                        }
+                    }
+                    ExportStatus.FAILED, ExportStatus.CANCELLED -> {
+                        TextButton(onClick = { ExportEngine.retryJob(job.id) }) {
+                            Text("Retry")
+                        }
+                        TextButton(onClick = { ExportEngine.deleteJob(job.id) }) {
+                            Text("Remove")
+                        }
+                    }
+                }
+            }
+            val error = job.errorMessage
+            if (job.status == ExportStatus.FAILED && error != null) {
+                Text(
+                    text = error,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(top = 4.dp)
+                )
+            }
+        }
+    }
+}
+
 @Composable
 private fun McLogsomeApp() {
     val context = LocalContext.current
@@ -4134,6 +5036,11 @@ private fun McLogsomeApp() {
     var editorSession by remember { mutableStateOf<EditSession?>(null) }
     var pendingTarget by remember { mutableStateOf<EditorTarget?>(null) }
     var showSettings by remember { mutableStateOf(false) }
+    var showExportJobs by remember { mutableStateOf(false) }
+
+    LaunchedEffect(Unit) {
+        ExportEngine.init(context)
+    }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -4167,9 +5074,11 @@ private fun McLogsomeApp() {
         }
     }
 
-    BackHandler(enabled = editorTarget != null || showSettings) {
+    BackHandler(enabled = editorTarget != null || showSettings || showExportJobs) {
         if (showSettings && editorTarget == null) {
             showSettings = false
+        } else if (showExportJobs && editorTarget == null) {
+            showExportJobs = false
         } else {
             editorTarget = null
             editorSession = null
@@ -4218,10 +5127,17 @@ private fun McLogsomeApp() {
             onBack = {
                 editorTarget = null
                 editorSession = null
+            },
+            onOpenExportJobs = {
+                editorTarget = null
+                editorSession = null
+                showExportJobs = true
             }
         )
     } else if (showSettings) {
         SettingsScreen(onBack = { showSettings = false })
+    } else if (showExportJobs) {
+        ExportJobsScreen(onBack = { showExportJobs = false })
     } else {
         LibraryScreen(
             granted = granted,
@@ -4231,6 +5147,7 @@ private fun McLogsomeApp() {
             onAllow = { permissionLauncher.launch(permission) },
             onImport = { importLauncher.launch(arrayOf("video/*")) },
             onOpenSettings = { showSettings = true },
+            onOpenExportJobs = { showExportJobs = true },
             onOpen = { clicked ->
                 if (hasSession(context, clicked.uri.toString())) {
                     pendingTarget = clicked

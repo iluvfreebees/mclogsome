@@ -34,10 +34,12 @@
 - [x] Triple-tap video cycles the letterbox background (black / white / grey)
 - [x] Separate Technical LUT repository in Settings + Technical LUT tab; applied before the creative LUT, own intensity, saved per video
 - [x] Settings depth: Storage (proxy cache size + clear), shader-cache toggle, Diagnostics (internal log, share/clear)
-- [x] Home entry cards: Timeline / LOG Gallery / Export Jobs (Timeline & Export Jobs show a roadmap dialog until those engines land)
+- [x] Home entry cards: Timeline / LOG Gallery / Export Jobs (Timeline shows a roadmap dialog until that engine lands; Export Jobs opens the real queue & history)
 - [x] Aurora wave background behind the home/library (dim teal→purple ribbons, static)
+- [x] Dedicated Export page with full tuning: source info, output, codec/quality/bitrate slider, frame rate, resolution, audio keep/none, destination folder, editable file name, size estimate; live render stats (progress %, render fps, frames done/total, elapsed, ETA)
+- [x] Moving red/blue aurora waves behind the Export page
 - [ ] Proxy actually drives timeline scrubbing (lands with the timeline milestone)
-- [ ] Output pills drive the export transform (lands with the export render engine)
+- [ ] Output pills drive an actual output transform (HLG/PQ tone mapping) — currently recorded on the job and baked into the file name tag
 - Not copied (intentional): MCRAW/RAW modes and DCP repository — McLogsome is LOG-only
 
 ## Recently done
@@ -59,6 +61,6 @@
 ## Roadmap
 
 - [ ] Timeline editing: trim, split, stitch, text overlays, speed, music (Opus/MP3/FLAC)
-- [ ] Export render engine (HEVC 10-bit / H.264) wired to the Export sheet
+- [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [ ] Adaptive denoise quality (live preview vs export pass)
 - [ ] Release signing + GitHub release APKs

@@ -1,0 +1,624 @@
+package com.mclogsome.app
+
+import android.content.ContentValues
+import android.content.Context
+import android.net.Uri
+import android.os.Build
+import android.os.Environment
+import android.provider.DocumentsContract
+import android.provider.MediaStore
+import android.util.Log
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.DefaultEncoderFactory
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import androidx.media3.transformer.VideoEncoderSettings
+import com.mclogsome.app.editor.GradeExportEffect
+import com.mclogsome.app.editor.GradeExportSnapshot
+import com.mclogsome.app.editor.buildCurveTextureBytes
+import com.mclogsome.app.editor.parseCubeLutDetailed
+import java.io.File
+import java.util.UUID
+import kotlin.coroutines.resume
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+
+enum class ExportStatus { QUEUED, RENDERING, DONE, FAILED, CANCELLED }
+
+class ExportJobState(
+    val id: String,
+    val videoUri: String,
+    val videoName: String,
+    val outputName: String,
+    val codec: String,
+    val outputProfile: String,
+    val quality: String,
+    val resolution: String,
+    val frameRateLabel: String,
+    val includeAudio: Boolean,
+    val bitrate: Int,
+    val createdAt: Long
+) {
+    var status by mutableStateOf(ExportStatus.QUEUED)
+    var progress by mutableStateOf(0)
+    var destUri by mutableStateOf<String?>(null)
+    var errorMessage by mutableStateOf<String?>(null)
+    /** Live render speed in frames per second (average since start). */
+    var renderFps by mutableStateOf(0f)
+    var framesDone by mutableStateOf(0)
+    var framesTotal by mutableStateOf(0)
+    var startedAtMs by mutableStateOf(0L)
+}
+
+internal data class VideoProbe(
+    val width: Int,
+    val height: Int,
+    val fps: Float,
+    val durationMs: Long,
+    val rotation: Int
+)
+
+internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
+    var w = 1920
+    var h = 1080
+    var fps = 24f
+    var durationMs = 0L
+    withContext(Dispatchers.IO) {
+        try {
+            val retriever = android.media.MediaMetadataRetriever()
+            retriever.setDataSource(context, uri)
+            w = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH
+            )?.toIntOrNull() ?: w
+            h = retriever.extractMetadata(
+                android.media.MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT
+            )?.toIntOrNull() ?: h
+            fps = runCatching {
+                val extractor = android.media.MediaExtractor()
+                extractor.setDataSource(context, uri, null)
+                var frameRate = fps
+                for (i in 0 until extractor.trackCount) {
+                    val format = extractor.getTrackFormat(i)
+                    val mime = format.getString(android.media.MediaFormat.KEY_MIME) ?: continue
+                    if (mime.startsWith("video/")) {
+                        frameRate = format.getFloat(
+                            android.media.MediaFormat.KEY_FRAME_RATE,
+                            fps
+                        )
+                        val durationUs = format.getLong(
+                            android.media.MediaFormat.KEY_DURATION,
+                            0L
+                        )
+                        if (durationUs > 0) durationMs = durationUs / 1000L
+                        break
+                    }
+                }
+                extractor.release()
+                frameRate
+            }.getOrDefault(fps)
+            if (durationMs == 0L) {
+                durationMs = retriever.extractMetadata(
+                    android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
+                )?.toLongOrNull() ?: 0L
+            }
+            if (durationMs == 0L) {
+                // MediaStore usually knows the duration even when the
+                // retriever/extractor do not (needed for frame totals).
+                try {
+                    context.contentResolver.query(
+                        uri,
+                        arrayOf(MediaStore.Video.Media.DURATION),
+                        null, null, null
+                    )?.use { cursor ->
+                        if (cursor.moveToFirst()) {
+                            durationMs = cursor.getLong(0)
+                        }
+                    }
+                } catch (e: Exception) {
+                    // Leave duration unknown.
+                }
+            }
+            retriever.release()
+            return@withContext VideoProbe(
+                w, h, fps.coerceIn(1f, 240f).let { if (it == 0f) 24f else it },
+                durationMs, loadRotation(context, uri)
+            )
+        } catch (e: Exception) {
+            // Fall through to defaults below.
+        }
+    }
+    return VideoProbe(
+        w, h, if (fps == 0f) 24f else fps, durationMs,
+        loadRotation(context, uri)
+    )
+}
+
+internal fun estimateBitrate(
+    probe: VideoProbe,
+    codec: String,
+    quality: String,
+    resolution: String
+): Int {
+    val dispW = if (probe.rotation == 90 || probe.rotation == 270) probe.height else probe.width
+    val dispH = if (probe.rotation == 90 || probe.rotation == 270) probe.width else probe.height
+    var outW = dispW.toFloat()
+    var outH = dispH.toFloat()
+    val cap = resolutionShortEdgeCap(resolution)
+    if (cap != null && minOf(outW, outH) > cap) {
+        val s = cap / minOf(outW, outH)
+        outW *= s
+        outH *= s
+    }
+    val bitsPerPixel = when (quality) {
+        "Original" -> 0.25f
+        "High" -> 0.18f
+        "Medium" -> 0.11f
+        else -> 0.06f
+    }
+    val codecFactor = if (codec == "HEVC") 0.7f else 1f
+    val raw = outW * outH * probe.fps.coerceIn(1f, 60f) * bitsPerPixel * codecFactor
+    return raw.toInt().coerceIn(500_000, 60_000_000)
+}
+
+internal fun loadExportFolderUri(context: Context): Uri? =
+    appPrefs(context).getString("export_folder_uri", null)?.let { Uri.parse(it) }
+
+internal fun saveExportFolderUri(context: Context, uri: Uri?) {
+    appPrefs(context).edit()
+        .putString("export_folder_uri", uri?.toString())
+        .apply()
+}
+
+internal fun manualQueueEnabled(context: Context): Boolean =
+    appPrefs(context).getBoolean("manual_queue", false)
+
+internal fun saveManualQueueEnabled(context: Context, enabled: Boolean) {
+    appPrefs(context).edit().putBoolean("manual_queue", enabled).apply()
+}
+
+internal fun resolutionShortEdgeCap(label: String): Int? = when (label) {
+    "1440p" -> 1440
+    "1080p" -> 1080
+    "720p" -> 720
+    else -> null
+}
+
+/**
+ * Export queue + history ("Queue & history" like the reference app).
+ * One render at a time; with manual queue processing on, jobs wait
+ * until Process is pressed in Export Jobs.
+ */
+object ExportEngine {
+    val jobs = mutableStateListOf<ExportJobState>()
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val snapshots = HashMap<String, GradeExportSnapshot>()
+    private var appContext: Context? = null
+    private var currentTask: Job? = null
+    private var currentJobId: String? = null
+    private var initialized = false
+
+    fun init(context: Context) {
+        appContext = context.applicationContext
+        if (initialized) return
+        initialized = true
+        val restored = loadPersisted(context.applicationContext)
+        restored.forEach { job ->
+            if (job.status == ExportStatus.RENDERING) {
+                job.status = ExportStatus.FAILED
+                job.errorMessage = "Interrupted — tap Retry to render again."
+            }
+        }
+        jobs.addAll(restored)
+    }
+
+    fun enqueue(
+        context: Context,
+        videoUri: Uri,
+        videoName: String,
+        outputName: String,
+        codec: String,
+        outputProfile: String,
+        quality: String,
+        resolution: String,
+        frameRateLabel: String,
+        includeAudio: Boolean,
+        bitrate: Int,
+        snapshot: GradeExportSnapshot
+    ): ExportJobState {
+        init(context)
+        val job = ExportJobState(
+            id = UUID.randomUUID().toString(),
+            videoUri = videoUri.toString(),
+            videoName = videoName,
+            outputName = outputName,
+            codec = codec,
+            outputProfile = outputProfile,
+            quality = quality,
+            resolution = resolution,
+            frameRateLabel = frameRateLabel,
+            includeAudio = includeAudio,
+            bitrate = bitrate,
+            createdAt = System.currentTimeMillis()
+        )
+        snapshots[job.id] = snapshot
+        jobs.add(0, job)
+        persist(context.applicationContext)
+        AppLog.add("export queued: $outputName ($codec, $outputProfile, $resolution)")
+        if (!manualQueueEnabled(context)) {
+            processQueue()
+        }
+        return job
+    }
+
+    fun hasQueued(): Boolean = jobs.any { it.status == ExportStatus.QUEUED }
+
+    fun processQueue() {
+        val context = appContext ?: return
+        if (currentTask?.isActive == true) return
+        val next = jobs.firstOrNull { it.status == ExportStatus.QUEUED } ?: return
+        currentJobId = next.id
+        currentTask = scope.launch { renderJob(next) }
+    }
+
+    fun cancelJob(id: String) {
+        val job = jobs.firstOrNull { it.id == id } ?: return
+        when (job.status) {
+            ExportStatus.RENDERING -> {
+                if (currentJobId == id) {
+                    currentTask?.cancel()
+                } else {
+                    job.status = ExportStatus.CANCELLED
+                }
+            }
+            ExportStatus.QUEUED -> job.status = ExportStatus.CANCELLED
+            else -> Unit
+        }
+        appContext?.let { persist(it) }
+    }
+
+    fun deleteJob(id: String) {
+        val context = appContext
+        if (currentJobId == id) currentTask?.cancel()
+        snapshots.remove(id)
+        jobs.removeAll { it.id == id }
+        if (context != null) persist(context)
+    }
+
+    fun retryJob(id: String) {
+        val context = appContext ?: return
+        val job = jobs.firstOrNull { it.id == id } ?: return
+        job.status = ExportStatus.QUEUED
+        job.progress = 0
+        job.errorMessage = null
+        persist(context)
+        if (!manualQueueEnabled(context)) {
+            processQueue()
+        }
+    }
+
+    private suspend fun renderJob(job: ExportJobState) {
+        val context = appContext ?: return
+        job.status = ExportStatus.RENDERING
+        job.progress = 0
+        job.errorMessage = null
+        val temp = File(File(context.cacheDir, "exports").apply { mkdirs() }, job.id + ".mp4")
+        try {
+            val snapshot = snapshots[job.id]
+                ?: buildSnapshotFromSession(context, job)
+                ?: throw IllegalStateException("No saved grade found for this video.")
+            val probe = probeVideo(context, Uri.parse(job.videoUri))
+            val bitrate = if (job.bitrate > 0) {
+                job.bitrate
+            } else {
+                estimateBitrate(probe, job.codec, job.quality, job.resolution)
+            }
+            val outFps = job.frameRateLabel.toIntOrNull()?.toFloat() ?: probe.fps
+            val totalFrames = ((probe.durationMs / 1000f) * outFps).toInt()
+            job.framesTotal = totalFrames
+            job.framesDone = 0
+            job.renderFps = 0f
+            val renderStartMs = System.currentTimeMillis()
+            job.startedAtMs = renderStartMs
+            val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
+            val ok = exportVideo(
+                context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
+                job.frameRateLabel.toIntOrNull(), !job.includeAudio
+            ) { p ->
+                job.progress = p
+                if (totalFrames > 0) {
+                    job.framesDone = (totalFrames * p / 100).coerceIn(0, totalFrames)
+                    val elapsedSec = (System.currentTimeMillis() - renderStartMs) / 1000f
+                    if (elapsedSec > 0.5f) {
+                        job.renderFps = job.framesDone / elapsedSec
+                    }
+                }
+            }
+            if (!ok) throw IllegalStateException("Encoder reported an error.")
+            val dest = withContext(Dispatchers.IO) {
+                copyToDestination(context, temp, job.outputName, loadExportFolderUri(context))
+            }
+            job.destUri = dest
+            job.progress = 100
+            job.status = ExportStatus.DONE
+            AppLog.add("export done: ${job.outputName}")
+        } catch (e: CancellationException) {
+            job.status = ExportStatus.CANCELLED
+            AppLog.add("export cancelled: ${job.outputName}")
+            throw e
+        } catch (e: Exception) {
+            job.status = ExportStatus.FAILED
+            job.errorMessage = e.message ?: "Export failed."
+            Log.e("McLogsome", "export failed for ${job.outputName}", e)
+            AppLog.add("export failed: ${job.outputName} (${e.message})")
+        } finally {
+            try {
+                temp.delete()
+            } catch (e: Exception) {
+                // Nothing to clean.
+            }
+            snapshots.remove(job.id)
+            if (currentJobId == job.id) currentJobId = null
+            persist(context)
+            // Drain the queue (manual mode: Process keeps going through
+            // queued jobs one at a time).
+            processQueue()
+        }
+    }
+
+    private suspend fun buildSnapshotFromSession(
+        context: Context,
+        job: ExportJobState
+    ): GradeExportSnapshot? {
+        val session = loadSession(context, job.videoUri) ?: return null
+        val lutData = session.lutUri?.let { uriString ->
+            withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(Uri.parse(uriString))
+                        ?.use { parseCubeLutDetailed(it).first }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+        }
+        val techLutData = session.techLutUri?.let { uriString ->
+            withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(Uri.parse(uriString))
+                        ?.use { parseCubeLutDetailed(it).first }
+                } catch (e: Exception) {
+                    null
+                }
+            }
+        }
+        val cg = session.colorGrade
+        return GradeExportSnapshot(
+            uniforms = session.grade.toUniforms(),
+            curveBytes = buildCurveTextureBytes(session.curves),
+            lutData = lutData,
+            techLutData = techLutData,
+            techIntensity = (session.techIntensity / 100f).coerceIn(0f, 1f),
+            tintShadow = tintOf(cg.shadows),
+            tintMid = tintOf(cg.midtones),
+            tintHigh = tintOf(cg.highlights),
+            gradeLumShadow = cg.shadows.luminance,
+            gradeLumMid = cg.midtones.luminance,
+            gradeLumHigh = cg.highlights.luminance,
+            hslHue = session.hsl.hue.toFloatArray(),
+            hslSat = session.hsl.saturation.toFloatArray(),
+            hslLum = session.hsl.luminance.toFloatArray(),
+            cropZoom = session.crop.zoom,
+            cropPanX = session.crop.panX / 100f,
+            cropPanY = session.crop.panY / 100f,
+            cropFit = if (session.crop.fit) 1f else 0f,
+            outputAspect = session.crop.aspect,
+            shortEdgeCap = resolutionShortEdgeCap(job.resolution)
+        )
+    }
+
+    private suspend fun exportVideo(
+        context: Context,
+        uri: Uri,
+        output: File,
+        snapshot: GradeExportSnapshot,
+        videoMime: String,
+        bitrate: Int,
+        frameRate: Int?,
+        removeAudio: Boolean,
+        onProgress: (Int) -> Unit
+    ): Boolean {
+        if (output.exists()) output.delete()
+        val mediaItem = MediaItem.Builder().setUri(uri).build()
+        val itemBuilder = EditedMediaItem.Builder(mediaItem)
+            .setEffects(Effects(emptyList(), listOf(GradeExportEffect(snapshot))))
+            .setRemoveAudio(removeAudio)
+        if (frameRate != null && frameRate > 0) {
+            itemBuilder.setFrameRate(frameRate)
+        }
+        val item = itemBuilder.build()
+        return suspendCancellableCoroutine { cont ->
+            val handler = android.os.Handler(android.os.Looper.getMainLooper())
+            val encoderFactory = DefaultEncoderFactory.Builder(context)
+                .setRequestedVideoEncoderSettings(
+                    VideoEncoderSettings.Builder().setBitrate(bitrate).build()
+                )
+                .build()
+            val transformer = Transformer.Builder(context)
+                .setVideoMimeType(videoMime)
+                .setEncoderFactory(encoderFactory)
+                .addListener(object : Transformer.Listener {
+                    override fun onCompleted(composition: Composition, result: ExportResult) {
+                        if (cont.isActive) cont.resume(true)
+                    }
+
+                    override fun onError(
+                        composition: Composition,
+                        result: ExportResult,
+                        exception: ExportException
+                    ) {
+                        Log.e("McLogsome", "export failed", exception)
+                        AppLog.add(
+                            "export failed: ${exception.errorCodeName}: ${exception.message}"
+                        )
+                        if (cont.isActive) cont.resume(false)
+                    }
+                })
+                .build()
+            val holder = ProgressHolder()
+            val poller = object : Runnable {
+                override fun run() {
+                    if (!cont.isActive) return
+                    try {
+                        transformer.getProgress(holder)
+                        onProgress(holder.progress.toInt().coerceIn(0, 100))
+                    } catch (e: Exception) {
+                        // Progress is best-effort only.
+                    }
+                    handler.postDelayed(this, 300)
+                }
+            }
+            cont.invokeOnCancellation {
+                handler.removeCallbacks(poller)
+                try {
+                    transformer.cancel()
+                } catch (e: Exception) {
+                    // Already finished.
+                }
+            }
+            handler.post(poller)
+            transformer.start(item, output.absolutePath)
+        }
+    }
+
+    private fun copyToDestination(
+        context: Context,
+        temp: File,
+        fileName: String,
+        treeUri: Uri?
+    ): String {
+        val resolver = context.contentResolver
+        if (treeUri != null) {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val parentDocUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, treeDocId)
+            val docUri = DocumentsContract.createDocument(
+                resolver, parentDocUri, "video/mp4", fileName
+            ) ?: throw IllegalStateException("Could not create the file in the chosen folder.")
+            resolver.openOutputStream(docUri, "w")?.use { out ->
+                temp.inputStream().use { it.copyTo(out) }
+            } ?: throw IllegalStateException("Could not open the destination file.")
+            return docUri.toString()
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, fileName)
+                put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
+                put(
+                    MediaStore.Video.Media.RELATIVE_PATH,
+                    Environment.DIRECTORY_MOVIES + "/McLogsome"
+                )
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: throw IllegalStateException("Could not create the export in Movies.")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    temp.inputStream().use { it.copyTo(out) }
+                } ?: throw IllegalStateException("Could not open the destination file.")
+            } catch (e: Exception) {
+                resolver.delete(uri, null, null)
+                throw e
+            }
+            values.clear()
+            values.put(MediaStore.Video.Media.IS_PENDING, 0)
+            resolver.update(uri, values, null, null)
+            return uri.toString()
+        }
+        val dir = File(
+            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES),
+            "McLogsome"
+        ).apply { mkdirs() }
+        val dest = File(dir, fileName)
+        temp.copyTo(dest, overwrite = true)
+        return "file://${dest.absolutePath}"
+    }
+
+    private fun persist(context: Context) {
+        val arr = JSONArray()
+        jobs.forEach { job ->
+            val o = JSONObject()
+            o.put("id", job.id)
+            o.put("videoUri", job.videoUri)
+            o.put("videoName", job.videoName)
+            o.put("outputName", job.outputName)
+            o.put("codec", job.codec)
+            o.put("outputProfile", job.outputProfile)
+            o.put("quality", job.quality)
+            o.put("resolution", job.resolution)
+            o.put("frameRateLabel", job.frameRateLabel)
+            o.put("includeAudio", job.includeAudio)
+            o.put("bitrate", job.bitrate)
+            o.put("createdAt", job.createdAt)
+            o.put("status", job.status.name)
+            o.put("progress", job.progress)
+            o.put("destUri", job.destUri ?: "")
+            o.put("error", job.errorMessage ?: "")
+            arr.put(o)
+        }
+        // Keep the most recent 30 entries.
+        val trimmed = JSONArray()
+        val keepFrom = maxOf(0, arr.length() - 30)
+        for (i in keepFrom until arr.length()) trimmed.put(arr.get(i))
+        appPrefs(context).edit().putString("export_jobs_v1", trimmed.toString()).apply()
+    }
+
+    private fun loadPersisted(context: Context): List<ExportJobState> {
+        val raw = appPrefs(context).getString("export_jobs_v1", null) ?: return emptyList()
+        return try {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).map { i ->
+                val o = arr.getJSONObject(i)
+                ExportJobState(
+                    id = o.optString("id"),
+                    videoUri = o.optString("videoUri"),
+                    videoName = o.optString("videoName"),
+                    outputName = o.optString("outputName"),
+                    codec = o.optString("codec", "H.264"),
+                    outputProfile = o.optString("outputProfile", "BT.709 SDR"),
+                    quality = o.optString("quality", "High"),
+                    resolution = o.optString("resolution", "Source"),
+                    frameRateLabel = o.optString("frameRateLabel", "Source"),
+                    includeAudio = o.optBoolean("includeAudio", true),
+                    bitrate = o.optInt("bitrate", 0),
+                    createdAt = o.optLong("createdAt", 0L)
+                ).apply {
+                    status = runCatching {
+                        ExportStatus.valueOf(o.optString("status", "QUEUED"))
+                    }.getOrDefault(ExportStatus.QUEUED)
+                    progress = o.optInt("progress", 0)
+                    destUri = o.optString("destUri").ifEmpty { null }
+                    errorMessage = o.optString("error").ifEmpty { null }
+                }
+            }
+        } catch (e: Exception) {
+            emptyList()
+        }
+    }
+}
