@@ -179,8 +179,12 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 private val InkBackground = Color(0xFF0B0D10)
 private val InkSurface = Color(0xFF14181D)
@@ -825,6 +829,79 @@ private fun videoPermission(): String =
         Manifest.permission.READ_EXTERNAL_STORAGE
     }
 
+private data class AuroraRibbon(
+    val y: Float,
+    val thickness: Float,
+    val amplitude: Float,
+    val phase: Float,
+    val wavelengthCycles: Float,
+    val alpha: Float
+)
+
+/**
+ * Dim aurora wave ribbons behind the home/library: teal on the left
+ * flowing into purple/magenta on the right, soft edges faked with
+ * expanded faint copies. Static (matches the reference), so no
+ * continuous redraw cost while scrolling.
+ */
+@Composable
+private fun AuroraWavesBackground(modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val w = size.width
+        val h = size.height
+        if (w <= 0f || h <= 0f) return@Canvas
+        val ribbons = listOf(
+            AuroraRibbon(0.28f, 0.17f, 0.020f, 0.4f, 0.8f, 0.18f),
+            AuroraRibbon(0.46f, 0.15f, 0.027f, 2.2f, 0.65f, 0.14f),
+            AuroraRibbon(0.62f, 0.18f, 0.023f, 4.1f, 0.9f, 0.16f),
+            AuroraRibbon(0.79f, 0.16f, 0.029f, 1.3f, 0.6f, 0.12f),
+            AuroraRibbon(0.94f, 0.15f, 0.021f, 5.4f, 0.85f, 0.10f)
+        )
+        val steps = 48
+        ribbons.forEach { ribbon ->
+            fun waveTop(x: Float, phase: Float): Float {
+                val u = x / w
+                val twoPi = 2f * PI.toFloat()
+                val main = sin(u * ribbon.wavelengthCycles * twoPi + phase)
+                val fine = sin(u * ribbon.wavelengthCycles * 2.7f * twoPi + phase * 1.7f)
+                return h * ribbon.y + h * ribbon.amplitude * (main * 0.72f + fine * 0.28f)
+            }
+            fun ribbonPath(growPx: Float): Path {
+                val thick = h * ribbon.thickness + growPx * 2f
+                val path = Path()
+                var x = 0f
+                path.moveTo(0f, waveTop(0f, ribbon.phase) - growPx)
+                while (x < w) {
+                    x = min(x + w / steps, w)
+                    path.lineTo(x, waveTop(x, ribbon.phase) - growPx)
+                }
+                var bx = w
+                path.lineTo(w, waveTop(w, ribbon.phase + 0.9f) + thick - growPx)
+                while (bx > 0f) {
+                    bx = max(bx - w / steps, 0f)
+                    path.lineTo(bx, waveTop(bx, ribbon.phase + 0.9f) + thick - growPx)
+                }
+                path.close()
+                return path
+            }
+            fun brushFor(scale: Float): Brush = Brush.horizontalGradient(
+                colors = listOf(
+                    Color(0xFF0E7C86).copy(alpha = ribbon.alpha * scale),
+                    Color(0xFF175E6E).copy(alpha = ribbon.alpha * 0.75f * scale),
+                    Color(0xFF4E2A6E).copy(alpha = ribbon.alpha * scale),
+                    Color(0xFF6E1E56).copy(alpha = ribbon.alpha * 0.85f * scale)
+                )
+            )
+            // Soft edges: expanded, fainter copies under the main band.
+            listOf(30.dp.toPx() to 0.22f, 16.dp.toPx() to 0.45f, 7.dp.toPx() to 0.7f)
+                .forEach { (grow, a) ->
+                    drawPath(ribbonPath(grow), brushFor(a))
+                }
+            drawPath(ribbonPath(0f), brushFor(1f))
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun HomeEntryCards(
@@ -969,6 +1046,12 @@ private fun LibraryScreen(
             )
         }
     ) { innerPadding ->
+        Box(modifier = Modifier.fillMaxSize()) {
+            AuroraWavesBackground(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            )
         when {
             !granted -> {
                 Column(
@@ -1087,6 +1170,7 @@ private fun LibraryScreen(
                     }
                 }
             }
+        }
         }
     }
 }

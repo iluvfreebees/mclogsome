@@ -35,6 +35,7 @@
 - [x] Separate Technical LUT repository in Settings + Technical LUT tab; applied before the creative LUT, own intensity, saved per video
 - [x] Settings depth: Storage (proxy cache size + clear), shader-cache toggle, Diagnostics (internal log, share/clear)
 - [x] Home entry cards: Timeline / LOG Gallery / Export Jobs (Timeline & Export Jobs show a roadmap dialog until those engines land)
+- [x] Aurora wave background behind the home/library (dim teal→purple ribbons, static)
 - [ ] Proxy actually drives timeline scrubbing (lands with the timeline milestone)
 - [ ] Output pills drive the export transform (lands with the export render engine)
 - Not copied (intentional): MCRAW/RAW modes and DCP repository — McLogsome is LOG-only
