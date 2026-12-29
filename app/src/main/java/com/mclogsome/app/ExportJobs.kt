@@ -229,7 +229,8 @@ internal data class TimelineClip(
     val height: Int,
     val trimStartMs: Long = 0L,
     val trimEndMs: Long = 0L,
-    val speed: Float = 1f
+    val speed: Float = 1f,
+    val muted: Boolean = false
 )
 
 internal fun clipsToJson(clips: List<TimelineClip>): String {
@@ -243,6 +244,7 @@ internal fun clipsToJson(clips: List<TimelineClip>): String {
         o.put("trimStartMs", clip.trimStartMs)
         o.put("trimEndMs", clip.trimEndMs)
         o.put("speed", clip.speed.toDouble())
+        o.put("muted", clip.muted)
         arr.put(o)
     }
     return arr.toString()
@@ -261,7 +263,8 @@ internal fun parseTimelineClips(json: String): List<TimelineClip> {
                 height = o.optInt("height", 0),
                 trimStartMs = o.optLong("trimStartMs", 0L),
                 trimEndMs = o.optLong("trimEndMs", 0L),
-                speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f)
+                speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f),
+                muted = o.optBoolean("muted", false)
             )
         }.filter { it.uri.isNotBlank() }
     } catch (e: Exception) {
@@ -718,7 +721,8 @@ object ExportEngine {
         overlayText: String,
         overlaySize: Float,
         overlayPosition: Int,
-        speed: Float
+        speed: Float,
+        audioGain: Float = 1f
     ): Effects {
         val videoEffects = mutableListOf<androidx.media3.common.Effect>(
             GradeExportEffect(snapshot)
@@ -730,6 +734,10 @@ object ExportEngine {
                 )
             )
         }
+        val audioProcessors = mutableListOf<androidx.media3.common.audio.AudioProcessor>()
+        if (audioGain != 1f) {
+            audioProcessors.add(GainAudioProcessor(audioGain.coerceIn(0f, 2f)))
+        }
         return if (speed < 0.99f || speed > 1.01f) {
             val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
                 override fun getSpeed(presentationTimeUs: Long): Float = speed
@@ -739,11 +747,11 @@ object ExportEngine {
             }
             val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
             Effects(
-                listOf(speedPair.first),
+                audioProcessors + speedPair.first,
                 videoEffects + speedPair.second
             )
         } else {
-            Effects(emptyList(), videoEffects)
+            Effects(audioProcessors, videoEffects)
         }
     }
 
@@ -770,7 +778,8 @@ object ExportEngine {
                         session?.overlayText ?: "",
                         session?.overlaySize ?: 1.4f,
                         session?.overlayPosition ?: 1,
-                        clip.speed
+                        clip.speed,
+                        audioGain = if (clip.muted) 0f else 1f
                     )
                 )
                 .build()

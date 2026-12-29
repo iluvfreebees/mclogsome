@@ -5795,6 +5795,10 @@ private fun TimelineScreen(
                                 }
                             }
                         },
+                        onToggleMute = {
+                            clips[index] = clip.copy(muted = !clip.muted)
+                            persistClips()
+                        },
                         onTrimChange = { s, e ->
                             clips[index] = clip.copy(trimStartMs = s, trimEndMs = e)
                             persistClips()
@@ -5893,6 +5897,7 @@ private fun TimelineClipRow(
     onMoveDown: () -> Unit,
     onRemove: () -> Unit,
     onSplit: () -> Unit,
+    onToggleMute: () -> Unit,
     onTrimChange: (Long, Long) -> Unit,
     speed: Float,
     onSpeedChange: (Float) -> Unit,
@@ -5947,9 +5952,12 @@ private fun TimelineClipRow(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                TextButton(onClick = onMoveUp) { Text("\u2191 Move up") }
-                TextButton(onClick = onMoveDown) { Text("\u2193 Move down") }
+                TextButton(onClick = onMoveUp) { Text("\u2191 Up") }
+                TextButton(onClick = onMoveDown) { Text("\u2193 Down") }
                 TextButton(onClick = onSplit) { Text("Split") }
+                TextButton(onClick = onToggleMute) {
+                    Text(if (clip.muted) "Unmute" else "Mute")
+                }
                 TextButton(onClick = onToggleExpand) {
                     Text(if (expanded) "Done" else "Trim")
                 }

@@ -46,10 +46,12 @@ paywall. Everything stays on your phone.
 
 ## Status
 
-v0.2.0 adds the timeline (stitch, split, per-clip trim/speed, background
-music), text overlays and the quality pass (denoise rework, anti-banding
-dither, VBR exports). On the roadmap: 10-bit HEVC export and real HDR
-output transforms. See [TODO.md](TODO.md).
+v0.5.0 adds per-clip mute, music volume, proxy-based preview playback
+and adaptive preview denoise on top of the timeline (stitch, split,
+per-clip trim/speed, background music), text overlays and the quality
+pass (denoise rework, anti-banding dither, VBR exports). On the roadmap:
+10-bit HEVC export and real HDR output transforms. See
+[TODO.md](TODO.md).
 
 ## Install
 
