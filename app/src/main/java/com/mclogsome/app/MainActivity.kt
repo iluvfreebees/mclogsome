@@ -74,6 +74,9 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as lazyColumnItems
 import androidx.compose.foundation.lazy.itemsIndexed as lazyColumnItemsIndexed
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -1389,9 +1392,11 @@ private fun LibraryScreen(
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 private fun VideoRow(video: VideoItem, onOpen: () -> Unit) {
     val context = LocalContext.current
+    val haptic = LocalHapticFeedback.current
     val thumbnail by produceState<Bitmap?>(initialValue = null, video.uri) {
         value = try {
             withContext(Dispatchers.IO) {
@@ -1438,11 +1443,54 @@ private fun VideoRow(video: VideoItem, onOpen: () -> Unit) {
         else -> "Video"
     }
     val fps = trackInfo?.second
+    var showFullName by remember { mutableStateOf(false) }
+    if (showFullName) {
+        AlertDialog(
+            onDismissRequest = { showFullName = false },
+            title = { Text("File name") },
+            text = {
+                Column {
+                    SelectionContainer {
+                        Text(
+                            text = video.name,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Text(
+                        text = listOfNotNull(
+                            formatDuration(video.durationMs),
+                            if (video.width > 0 && video.height > 0) {
+                                "${video.width}x${video.height}"
+                            } else {
+                                null
+                            },
+                            fps?.let { "%.0f fps".format(it) },
+                            formatCacheSize(video.sizeBytes)
+                        ).joinToString(" \u2022 "),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 10.dp)
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showFullName = false }) { Text("OK") }
+            }
+        )
+    }
     Surface(
-        onClick = onOpen,
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(20.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier
+            .fillMaxWidth()
+            .combinedClickable(
+                onClick = onOpen,
+                onLongClick = {
+                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                    showFullName = true
+                }
+            )
     ) {
         Row(
             modifier = Modifier.padding(10.dp),
