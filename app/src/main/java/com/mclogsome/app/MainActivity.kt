@@ -5303,6 +5303,7 @@ private fun TimelineScreen(
     var quality by remember { mutableStateOf("High") }
     var expandedIndex by remember { mutableStateOf(-1) }
     var musicUriStr by remember { mutableStateOf(loadTimelineMusicUri(context)) }
+    var musicGain by remember { mutableStateOf(loadTimelineMusicGain(context)) }
     var musicName by remember { mutableStateOf(loadTimelineMusicName(context)) }
     val musicPicker = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -5478,7 +5479,7 @@ private fun TimelineScreen(
                             }
                             ExportEngine.enqueueTimeline(
                                 context, clips.toList(), codec, quality, bitrate,
-                                musicUriStr
+                                musicUriStr, musicGain
                             )
                         }
                     },
@@ -5551,6 +5552,21 @@ private fun TimelineScreen(
                         ) {
                             Text("Remove")
                         }
+                    }
+                }
+                if (musicUriStr.isNotBlank()) {
+                    Box(modifier = Modifier.padding(horizontal = 12.dp)) {
+                        SliderRow(
+                            label = "Music volume",
+                            value = musicGain,
+                            valueRange = 0f..2f,
+                            resetValue = 1f,
+                            format = { "%.0f%%".format(it * 100f) },
+                            onValueChange = { v ->
+                                musicGain = v
+                                saveTimelineMusicGain(context, v)
+                            }
+                        )
                     }
                 }
             }

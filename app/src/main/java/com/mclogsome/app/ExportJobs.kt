@@ -75,7 +75,8 @@ class ExportJobState(
     val createdAt: Long,
     val kind: String = "single",
     val clipsJson: String = "",
-    val musicUri: String = ""
+    val musicUri: String = "",
+    val musicGain: Float = 1f
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
     var progress by mutableStateOf(0)
@@ -290,11 +291,63 @@ internal fun saveTimelineMusic(context: Context, uri: String, name: String) {
         .apply()
 }
 
+internal fun loadTimelineMusicGain(context: Context): Float =
+    appPrefs(context).getFloat("timeline_music_gain", 1f).coerceIn(0f, 2f)
+
+internal fun saveTimelineMusicGain(context: Context, gain: Float) {
+    appPrefs(context).edit().putFloat("timeline_music_gain", gain).apply()
+}
+
 internal fun resolutionShortEdgeCap(label: String): Int? = when (label) {
     "1440p" -> 1440
     "1080p" -> 1080
     "720p" -> 720
     else -> null
+}
+
+/** Simple PCM gain stage (music volume / clip mute). */
+private class GainAudioProcessor(
+    private val gain: Float
+) : androidx.media3.common.audio.BaseAudioProcessor() {
+    override fun onConfigure(
+        inputAudioFormat: androidx.media3.common.audio.AudioProcessor.AudioFormat
+    ): androidx.media3.common.audio.AudioProcessor.AudioFormat {
+        if (inputAudioFormat.encoding != androidx.media3.common.C.ENCODING_PCM_16BIT &&
+            inputAudioFormat.encoding != androidx.media3.common.C.ENCODING_PCM_FLOAT
+        ) {
+            throw androidx.media3.common.audio.AudioProcessor.UnhandledAudioFormatException(
+                inputAudioFormat
+            )
+        }
+        return inputAudioFormat
+    }
+
+    override fun queueInput(inputBuffer: java.nio.ByteBuffer) {
+        if (!inputBuffer.hasRemaining()) return
+        val format = inputAudioFormat
+        val inputBytes = ByteArray(inputBuffer.remaining())
+        inputBuffer.get(inputBytes)
+        val view = java.nio.ByteBuffer.wrap(inputBytes)
+            .order(java.nio.ByteOrder.nativeOrder())
+        val outputBuffer = replaceOutputBuffer(inputBytes.size)
+        val outView = outputBuffer.order(java.nio.ByteOrder.nativeOrder())
+        if (format.encoding == androidx.media3.common.C.ENCODING_PCM_FLOAT) {
+            val floats = view.asFloatBuffer()
+            val outFloats = outView.asFloatBuffer()
+            while (floats.hasRemaining()) {
+                outFloats.put((floats.get() * gain).coerceIn(-1f, 1f))
+            }
+        } else {
+            val shorts = view.asShortBuffer()
+            val outShorts = outView.asShortBuffer()
+            while (shorts.hasRemaining()) {
+                val v = shorts.get() * gain
+                outShorts.put(v.coerceIn(-32768f, 32767f).toInt().toShort())
+            }
+        }
+        outputBuffer.position(inputBytes.size)
+        outputBuffer.flip()
+    }
 }
 
 /** Bold white caption with a soft shadow, sized to the output frame. */
@@ -434,7 +487,8 @@ object ExportEngine {
         codec: String,
         quality: String,
         bitrate: Int,
-        musicUri: String = ""
+        musicUri: String = "",
+        musicGain: Float = 1f
     ): ExportJobState {
         init(context)
         val job = ExportJobState(
@@ -458,7 +512,8 @@ object ExportEngine {
             createdAt = System.currentTimeMillis(),
             kind = "timeline",
             clipsJson = clipsToJson(clips),
-            musicUri = musicUri
+            musicUri = musicUri,
+            musicGain = musicGain.coerceIn(0f, 2f)
         )
         jobs.add(0, job)
         persist(context.applicationContext)
@@ -720,6 +775,11 @@ object ExportEngine {
         if (job.musicUri.isNotBlank()) {
             val musicItem = EditedMediaItem.Builder(
                 MediaItem.Builder().setUri(Uri.parse(job.musicUri)).build()
+            ).setEffects(
+                Effects(
+                    listOf(GainAudioProcessor(job.musicGain.coerceIn(0f, 2f))),
+                    emptyList()
+                )
             ).build()
             sequences.add(EditedMediaItemSequence(listOf(musicItem), true))
         }
@@ -944,6 +1004,7 @@ object ExportEngine {
             o.put("kind", job.kind)
             o.put("clipsJson", job.clipsJson)
             o.put("musicUri", job.musicUri)
+            o.put("musicGain", job.musicGain.toDouble())
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -986,7 +1047,8 @@ object ExportEngine {
                     createdAt = o.optLong("createdAt", 0L),
                     kind = o.optString("kind", "single"),
                     clipsJson = o.optString("clipsJson", ""),
-                    musicUri = o.optString("musicUri", "")
+                    musicUri = o.optString("musicUri", ""),
+                    musicGain = o.optDouble("musicGain", 1.0).toFloat().coerceIn(0f, 2f)
                 ).apply {
                     status = runCatching {
                         ExportStatus.valueOf(o.optString("status", "QUEUED"))
