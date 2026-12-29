@@ -1874,7 +1874,8 @@ private fun PlaybackControls(
     trimEndMs: Long = 0L,
     onTrimChange: (Long, Long) -> Unit = { _, _ -> },
     speed: Float = 1f,
-    onSpeedChange: (Float) -> Unit = {}
+    onSpeedChange: (Float) -> Unit = {},
+    onPlayingChange: (Boolean) -> Unit = {}
 ) {
     var isPlaying by remember(player) { mutableStateOf(false) }
     var positionMs by remember(player) { mutableStateOf(0L) }
@@ -1884,6 +1885,10 @@ private fun PlaybackControls(
 
     LaunchedEffect(player, speed) {
         player.playbackParameters = PlaybackParameters(speed)
+    }
+
+    LaunchedEffect(isPlaying) {
+        onPlayingChange(isPlaying)
     }
 
     LaunchedEffect(player, trimStartMs, trimEndMs) {
@@ -3926,6 +3931,10 @@ private fun EditorScreen(
                 onSpeedChange = { v ->
                     speedState.value = v
                     maybeSaveSession(gradeState.value, curvesState.value)
+                },
+                onPlayingChange = { playing ->
+                    renderer.previewDenoiseScale = if (playing) 0.55f else 1f
+                    glViewHolder[0]?.requestRender()
                 }
             )
 

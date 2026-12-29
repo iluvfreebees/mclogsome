@@ -107,6 +107,10 @@ class GradeRenderer(
     private var boxWidth: Int = 1
     private var boxHeight: Int = 1
 
+    /** Preview denoise quality scaler (0.55 while playing, 1 paused). */
+    @Volatile
+    var previewDenoiseScale: Float = 1f
+
     /** Called (on any thread) whenever a decoded frame is available. */
     @Volatile
     var onFrameAvailable: (() -> Unit)? = null
@@ -369,8 +373,9 @@ class GradeRenderer(
         uniform1f("uTint", u.tint)
         uniform1f("uSaturation", u.saturation)
         uniform1f("uVibrance", u.vibrance)
-        uniform1f("uDenoise", u.denoise)
-        uniform1f("uColorDenoise", u.colorDenoise)
+        uniform1f("uDenoise", u.denoise * previewDenoiseScale)
+        uniform1f("uColorDenoise", u.colorDenoise * previewDenoiseScale)
+        uniform1f("uDenoiseScale", previewDenoiseScale)
         uniform1f("uSharpness", u.sharpness)
         uniform1f("uClarity", u.clarity)
         uniform1f("uVignette", u.vignette)
@@ -683,6 +688,7 @@ class GradeRenderer(
             uniform vec2 uTexel;
             uniform float uDenoiseRadius;
             uniform float uDownscale;
+            uniform float uDenoiseScale;
             uniform int uRotStep;
 
             uniform float uExposure;
@@ -785,6 +791,10 @@ class GradeRenderer(
                 for (int dx = -2; dx <= 2; dx++) {
                     for (int dy = -2; dy <= 2; dy++) {
                         if (dx == 0 && dy == 0) continue;
+                        // Adaptive preview quality: drop the outer ring
+                        // (5x5 -> 3x3) while video is playing.
+                        if (uDenoiseScale < 0.8 &&
+                            (dx == -2 || dx == 2 || dy == -2 || dy == 2)) continue;
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius);
                         float dist = length(s - center);
                         float spatial = exp(-float(dx * dx + dy * dy) * 0.22);
@@ -807,6 +817,8 @@ class GradeRenderer(
                 for (int dx = -2; dx <= 2; dx++) {
                     for (int dy = -2; dy <= 2; dy++) {
                         if (dx == 0 && dy == 0) continue;
+                        if (uDenoiseScale < 0.8 &&
+                            (dx == -2 || dx == 2 || dy == -2 || dy == 2)) continue;
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * stepPx);
                         vec3 sYcc = toYcbcr(s);
                         float lumaDiff = abs(sYcc.x - centerYcc.x);
