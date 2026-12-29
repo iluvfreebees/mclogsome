@@ -111,6 +111,10 @@ class GradeRenderer(
     @Volatile
     var previewDenoiseScale: Float = 1f
 
+    /** While playing, the grade renders at 0.6x and blits up (DRS). */
+    @Volatile
+    var previewPlaying: Boolean = false
+
     /** Called (on any thread) whenever a decoded frame is available. */
     @Volatile
     var onFrameAvailable: (() -> Unit)? = null
@@ -139,6 +143,11 @@ class GradeRenderer(
     private val techLutTextureId = IntArray(1)
     private val prevTextureId = IntArray(1)
     private val prevFboId = IntArray(1)
+    private val gradeTextureId = IntArray(1)
+    private val gradeFboId = IntArray(1)
+    private var blitProgram: Int = 0
+    private var gradeW: Int = 0
+    private var gradeH: Int = 0
     private var copyProgram: Int = 0
     private var prevWidth: Int = 0
     private var prevHeight: Int = 0
@@ -189,6 +198,20 @@ class GradeRenderer(
                 GLES20.glDeleteFramebuffers(1, prevFboId, 0)
                 prevFboId[0] = 0
             }
+            if (blitProgram != 0) {
+                GLES20.glDeleteProgram(blitProgram)
+                blitProgram = 0
+            }
+            if (gradeTextureId[0] != 0) {
+                GLES20.glDeleteTextures(1, gradeTextureId, 0)
+                gradeTextureId[0] = 0
+            }
+            if (gradeFboId[0] != 0) {
+                GLES20.glDeleteFramebuffers(1, gradeFboId, 0)
+                gradeFboId[0] = 0
+            }
+            gradeW = 0
+            gradeH = 0
         } catch (e: Exception) {
             // GL context may already be gone.
         }
@@ -269,6 +292,11 @@ class GradeRenderer(
         GLES20.glGenTextures(1, prevTextureId, 0)
         GLES20.glGenFramebuffers(1, prevFboId, 0)
         copyProgram = buildProgram(VERTEX_SHADER, COPY_FRAGMENT_SHADER)
+        GLES20.glGenTextures(1, gradeTextureId, 0)
+        GLES20.glGenFramebuffers(1, gradeFboId, 0)
+        blitProgram = buildProgram(VERTEX_SHADER, BLIT_FRAGMENT_SHADER)
+        gradeW = 0
+        gradeH = 0
         prevWidth = 0
         prevHeight = 0
         hasPrevFrame = false
@@ -325,8 +353,22 @@ class GradeRenderer(
         st.getTransformMatrix(transformMatrix)
 
         val u = uniforms
+        // Dynamic resolution while playing: grade into a 0.6x target
+        // and blit up. The full grade shader at box size is the preview
+        // bottleneck on midrange GPUs; paused frames render full-res.
+        val useDrs = previewPlaying && blitProgram != 0 &&
+            gradeTextureId[0] != 0 && boxWidth > 480 && boxHeight > 320
+        val renderW = if (useDrs) (boxWidth * 0.6f).toInt().coerceAtLeast(320) else boxWidth
+        val renderH = if (useDrs) (boxHeight * 0.6f).toInt().coerceAtLeast(240) else boxHeight
+        if (useDrs && (renderW != gradeW || renderH != gradeH)) {
+            allocateGradeTexture(renderW, renderH)
+        }
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
+        if (useDrs && gradeFboId[0] != 0 && gradeW > 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, gradeFboId[0])
+            GLES20.glViewport(0, 0, gradeW, gradeH)
+        }
         GLES20.glClearColor(0f, 0f, 0f, 1f)
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
 
@@ -398,7 +440,9 @@ class GradeRenderer(
         )
         uniform1f(
             "uDownscale",
-            frameWidth.toFloat() / boxWidth.coerceAtLeast(1).toFloat()
+            frameWidth.toFloat() /
+                (if (useDrs && gradeW > 0) gradeW else boxWidth).coerceAtLeast(1)
+                    .toFloat()
         )
         uniform3f("uTintShadow", tintShadow)
         uniform3f("uTintMid", tintMid)
@@ -414,7 +458,16 @@ class GradeRenderer(
         uniform1f("uCropFit", cropFit)
         uniform1f("uBypass", if (bypassGrade) 1f else 0f)
         uniform1f("uImgAspect", imageAspect)
-        uniform1f("uBoxAspect", if (boxHeight > 0) boxWidth.toFloat() / boxHeight else 1f)
+        uniform1f(
+            "uBoxAspect",
+            if (useDrs && gradeH > 0) {
+                gradeW.toFloat() / gradeH
+            } else if (boxHeight > 0) {
+                boxWidth.toFloat() / boxHeight
+            } else {
+                1f
+            }
+        )
         uniformArray1f("uHslHue", hslHue)
         uniformArray1f("uHslSat", hslSat)
         uniformArray1f("uHslLum", hslLum)
@@ -471,6 +524,66 @@ class GradeRenderer(
             GLES20.glViewport(0, 0, boxWidth, boxHeight)
             hasPrevFrame = true
         }
+
+        if (useDrs && gradeTextureId[0] != 0 && gradeW > 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, boxWidth, boxHeight)
+            GLES20.glUseProgram(blitProgram)
+            GLES30.glBindVertexArray(vao)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, gradeTextureId[0])
+            val texLoc = GLES20.glGetUniformLocation(blitProgram, "uTexture")
+            if (texLoc >= 0) GLES20.glUniform1i(texLoc, 0)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindVertexArray(0)
+        }
+    }
+
+    private fun allocateGradeTexture(width: Int, height: Int) {
+        if (gradeTextureId[0] == 0 || gradeFboId[0] == 0) return
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, gradeTextureId[0])
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, gradeFboId[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            gradeTextureId[0],
+            0
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        gradeW = width
+        gradeH = height
     }
 
     private fun allocatePrevTexture(width: Int, height: Int) {
@@ -673,6 +786,17 @@ class GradeRenderer(
             void main() {
                 vec2 tuv = (uTexMatrix * vec4(vUv, 0.0, 1.0)).xy;
                 outColor = vec4(texture(uTexture, tuv).rgb, 1.0);
+            }
+        """
+
+        private const val BLIT_FRAGMENT_SHADER = """
+            #version 300 es
+            precision highp float;
+            uniform sampler2D uTexture;
+            in vec2 vUv;
+            out vec4 outColor;
+            void main() {
+                outColor = vec4(texture(uTexture, vUv).rgb, 1.0);
             }
         """
 

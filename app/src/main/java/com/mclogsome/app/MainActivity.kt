@@ -3960,6 +3960,7 @@ private fun EditorScreen(
                     maybeSaveSession(gradeState.value, curvesState.value)
                 },
                 onPlayingChange = { playing ->
+                    renderer.previewPlaying = playing
                     renderer.previewDenoiseScale = if (playing) 0.55f else 1f
                     glViewHolder[0]?.requestRender()
                 }
