@@ -73,6 +73,7 @@ import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as lazyColumnItems
+import androidx.compose.foundation.lazy.itemsIndexed as lazyColumnItemsIndexed
 import androidx.compose.foundation.lazy.items as lazyRowItems
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -5299,6 +5300,7 @@ private fun TimelineScreen(
     }
     var codec by remember { mutableStateOf("HEVC") }
     var quality by remember { mutableStateOf("High") }
+    var expandedIndex by remember { mutableStateOf(-1) }
     var musicUriStr by remember { mutableStateOf(loadTimelineMusicUri(context)) }
     var musicName by remember { mutableStateOf(loadTimelineMusicName(context)) }
     val musicPicker = rememberLauncherForActivityResult(
@@ -5575,26 +5577,76 @@ private fun TimelineScreen(
                         )
                     }
                 }
-                lazyColumnItems(clips, key = { "clip-" + it.uri }) { clip ->
-                    val clipIndex = clips.indexOf(clip)
+                lazyColumnItemsIndexed(
+                    clips,
+                    key = { index, _ -> "clip-$index" }
+                ) { index, clip ->
                     TimelineClipRow(
                         clip = clip,
+                        expanded = expandedIndex == index,
+                        onToggleExpand = {
+                            expandedIndex = if (expandedIndex == index) -1 else index
+                        },
                         onMoveUp = {
-                            if (clipIndex > 0) {
-                                clips.removeAt(clipIndex)
-                                clips.add(clipIndex - 1, clip)
+                            if (index > 0) {
+                                clips.removeAt(index)
+                                clips.add(index - 1, clip)
+                                expandedIndex = when (expandedIndex) {
+                                    index -> index - 1
+                                    index - 1 -> index
+                                    else -> expandedIndex
+                                }
                                 persistClips()
                             }
                         },
                         onMoveDown = {
-                            if (clipIndex in 0 until clips.lastIndex) {
-                                clips.removeAt(clipIndex)
-                                clips.add(clipIndex + 1, clip)
+                            if (index < clips.lastIndex) {
+                                clips.removeAt(index)
+                                clips.add(index + 1, clip)
+                                expandedIndex = when (expandedIndex) {
+                                    index -> index + 1
+                                    index + 1 -> index
+                                    else -> expandedIndex
+                                }
                                 persistClips()
                             }
                         },
                         onRemove = {
-                            clips.remove(clip)
+                            clips.removeAt(index)
+                            expandedIndex = when {
+                                expandedIndex == index -> -1
+                                expandedIndex > index -> expandedIndex - 1
+                                else -> expandedIndex
+                            }
+                            persistClips()
+                        },
+                        onSplit = {
+                            scope.launch {
+                                val probe = probeVideo(context, Uri.parse(clip.uri))
+                                val endBound = if (clip.trimEndMs > 0) {
+                                    clip.trimEndMs
+                                } else {
+                                    probe.durationMs
+                                }
+                                val startBound = clip.trimStartMs
+                                if (endBound - startBound > 1000) {
+                                    val mid = (startBound + endBound) / 2
+                                    val first = clip.copy(trimEndMs = mid)
+                                    val second = clip.copy(trimStartMs = mid)
+                                    clips.removeAt(index)
+                                    clips.add(index, second)
+                                    clips.add(index, first)
+                                    persistClips()
+                                }
+                            }
+                        },
+                        onTrimChange = { s, e ->
+                            clips[index] = clip.copy(trimStartMs = s, trimEndMs = e)
+                            persistClips()
+                        },
+                        speed = clip.speed,
+                        onSpeedChange = { v ->
+                            clips[index] = clip.copy(speed = v)
                             persistClips()
                         },
                         onEdit = {
@@ -5624,12 +5676,16 @@ private fun TimelineScreen(
                     TimelineAddRow(
                         video = video,
                         onAdd = {
+                            val sess = loadSession(context, video.uri.toString())
                             clips.add(
                                 TimelineClip(
                                     uri = video.uri.toString(),
                                     name = video.name,
                                     width = video.width,
-                                    height = video.height
+                                    height = video.height,
+                                    trimStartMs = sess?.trimStartMs ?: 0L,
+                                    trimEndMs = sess?.trimEndMs ?: 0L,
+                                    speed = sess?.speed ?: 1f
                                 )
                             )
                             persistClips()
@@ -5676,11 +5732,23 @@ private fun TimelineThumb(uriString: String) {
 @Composable
 private fun TimelineClipRow(
     clip: TimelineClip,
+    expanded: Boolean,
+    onToggleExpand: () -> Unit,
     onMoveUp: () -> Unit,
     onMoveDown: () -> Unit,
     onRemove: () -> Unit,
+    onSplit: () -> Unit,
+    onTrimChange: (Long, Long) -> Unit,
+    speed: Float,
+    onSpeedChange: (Float) -> Unit,
     onEdit: () -> Unit
 ) {
+    val context = LocalContext.current
+    val probe by produceState<VideoProbe?>(initialValue = null, clip.uri, expanded) {
+        if (expanded) {
+            value = probeVideo(context, Uri.parse(clip.uri))
+        }
+    }
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(20.dp),
@@ -5718,14 +5786,46 @@ private fun TimelineClipRow(
                         modifier = Modifier.size(22.dp)
                     )
                 }
-                TextButton(onClick = onRemove) { Text("✕") }
+                TextButton(onClick = onRemove) { Text("\u2715") }
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.End
             ) {
-                TextButton(onClick = onMoveUp) { Text("↑ Move up") }
-                TextButton(onClick = onMoveDown) { Text("↓ Move down") }
+                TextButton(onClick = onMoveUp) { Text("\u2191 Move up") }
+                TextButton(onClick = onMoveDown) { Text("\u2193 Move down") }
+                TextButton(onClick = onSplit) { Text("Split") }
+                TextButton(onClick = onToggleExpand) {
+                    Text(if (expanded) "Done" else "Trim")
+                }
+            }
+            if (expanded) {
+                val p = probe
+                if (p != null && p.durationMs > 0) {
+                    TrimRangeBar(
+                        durationMs = p.durationMs,
+                        startMs = clip.trimStartMs,
+                        endMs = clip.trimEndMs,
+                        onChange = onTrimChange
+                    )
+                    Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+                        SliderRow(
+                            label = "Speed",
+                            value = speed,
+                            valueRange = 0.25f..2f,
+                            resetValue = 1f,
+                            format = { "%.2fx".format(it) },
+                            onValueChange = onSpeedChange
+                        )
+                    }
+                } else {
+                    Text(
+                        text = "Loading clip info\u2026",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, top = 6.dp)
+                    )
+                }
             }
         }
     }

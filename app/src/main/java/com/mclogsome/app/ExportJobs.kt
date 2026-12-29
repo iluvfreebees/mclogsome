@@ -225,7 +225,10 @@ internal data class TimelineClip(
     val uri: String,
     val name: String,
     val width: Int,
-    val height: Int
+    val height: Int,
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L,
+    val speed: Float = 1f
 )
 
 internal fun clipsToJson(clips: List<TimelineClip>): String {
@@ -236,6 +239,9 @@ internal fun clipsToJson(clips: List<TimelineClip>): String {
         o.put("name", clip.name)
         o.put("width", clip.width)
         o.put("height", clip.height)
+        o.put("trimStartMs", clip.trimStartMs)
+        o.put("trimEndMs", clip.trimEndMs)
+        o.put("speed", clip.speed.toDouble())
         arr.put(o)
     }
     return arr.toString()
@@ -251,7 +257,10 @@ internal fun parseTimelineClips(json: String): List<TimelineClip> {
                 uri = o.optString("uri"),
                 name = o.optString("name", "Video"),
                 width = o.optInt("width", 0),
-                height = o.optInt("height", 0)
+                height = o.optInt("height", 0),
+                trimStartMs = o.optLong("trimStartMs", 0L),
+                trimEndMs = o.optLong("trimEndMs", 0L),
+                speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f)
             )
         }.filter { it.uri.isNotBlank() }
     } catch (e: Exception) {
@@ -686,8 +695,8 @@ object ExportEngine {
             val session = loadSession(context, clip.uri)
             val snapshot = snapshotFromSession(context, session, "Source")
             val mediaBuilder = MediaItem.Builder().setUri(Uri.parse(clip.uri))
-            val trimStart = session?.trimStartMs ?: 0L
-            val trimEnd = session?.trimEndMs ?: 0L
+            val trimStart = clip.trimStartMs
+            val trimEnd = clip.trimEndMs
             if (trimStart > 0 || trimEnd > 0) {
                 val clipBuilder = MediaItem.ClippingConfiguration.Builder()
                 if (trimStart > 0) clipBuilder.setStartPositionUs(trimStart * 1000L)
@@ -701,7 +710,7 @@ object ExportEngine {
                         session?.overlayText ?: "",
                         session?.overlaySize ?: 1.4f,
                         session?.overlayPosition ?: 1,
-                        session?.speed ?: 1f
+                        clip.speed
                     )
                 )
                 .build()
@@ -721,12 +730,9 @@ object ExportEngine {
         for (clip in clips) {
             val probe = probeVideo(context, Uri.parse(clip.uri))
             if (firstProbe == null) firstProbe = probe
-            val session = loadSession(context, clip.uri)
-            val trimEnd = session?.trimEndMs ?: 0L
-            val trimStart = session?.trimStartMs ?: 0L
-            val clipDurMs = ((if (trimEnd > 0) trimEnd else probe.durationMs) -
-                trimStart).coerceAtLeast(0)
-            val clipSpeed = (session?.speed ?: 1f).coerceIn(0.25f, 2f)
+            val clipDurMs = ((if (clip.trimEndMs > 0) clip.trimEndMs else probe.durationMs) -
+                clip.trimStartMs).coerceAtLeast(0)
+            val clipSpeed = clip.speed.coerceIn(0.25f, 2f)
             totalFrames += ((clipDurMs / 1000f) * probe.fps / clipSpeed).toInt()
         }
         if (bitrate <= 0 && firstProbe != null) {
