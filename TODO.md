@@ -65,4 +65,4 @@
 - [ ] Timeline editing: multi-clip stitch, split, text overlays, speed, music (Opus/MP3/FLAC) — single-clip trim done
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [ ] Adaptive denoise quality (live preview vs export pass)
-- [ ] Release signing + GitHub release APKs
+- [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)

@@ -5,28 +5,50 @@ shooting LOG on phones — Galaxy S25+, A52s, S21 Ultra — with MotionCam
 DirectLog and grading it right on the device. No account, no subscription, no
 paywall. Everything stays on your phone.
 
+<p>
+  <img src="docs/shots/home.png" width="300">
+  <img src="docs/shots/editor.png" width="300">
+  <img src="docs/shots/export.png" width="300">
+</p>
+
 ## What it does
 
 - Edits LOG footage shot on phones (Samsung Log, Apple Log and other BT.709
   DirectLog profiles), open-gate 4:3 / 3:4 included
-- **LUT library from your own folders** — import as many LUT folders as you
-  like (`.cube`), browse them folder by folder with live previews rendered on
-  your current frame, and heart your favourites
-- Manual grading when you're not using a conversion LUT: Light, Color,
-  Curves, Detail (denoise + color denoise) and Effects (vignette, clarity)
-- Timeline editing: trim, split, stitch clips, text overlays, subtle per-clip
-  speed, clip + music audio (Opus / MP3 / FLAC)
+- **LUT library from your own folders** — creative LUTs and technical
+  conversion LUTs (Log → Rec.709 etc.) live in separate repositories in
+  Settings. Browse folder by folder with live previews rendered on your
+  current frame, heart your favourites. Technical LUTs apply before creative
+  ones, each with its own intensity
+- Full manual grading: Light, Color (temperature/tint), HSL wheels +
+  per-colour controls, Curves, Detail (clarity/texture/sharpness/dehaze),
+  Effects (bloom, lens flare, grain, vignette, chromatic aberration)
+- **Denoise that works in preview and export**: temporal previous-frame
+  blend plus spatial bilateral luma and a dedicated chroma-noise pass
+- Single-clip **trim** with dual handles — playback loops inside the trim
+  and exports bake it in
 - Custom aspect ratios — presets (3:4, 4:3, 16:9, 9:16, 1:1, 2.39:1) plus
   your own, with Fit / Fill / manual pan-and-zoom reframing for open-gate
   footage
-- Projects with autosave, and HEVC 10-bit / H.264 export with quality presets
-  from Original down to Low
+- Export page with real tuning: output (BT.709 SDR / BT.709 / BT.2100 HLG /
+  BT.2100 PQ), H.264 or HEVC, quality Original–Low, bitrate Source or a
+  custom slider, frame rate, resolution, audio keep/none, destination
+  folder (default `Movies/McLogsome`) and an editable file name. Exports
+  land in a queue & history with live render fps, frames and ETA
+- Per-video autosave (Resume or Start new), proxy cache built on open so
+  grading starts instantly
 
 ## Status
 
-Early development. The DirectLog pipeline is verified against real phone
-footage (2304x1728 open-gate, H.264, ~100 Mb/s, 24 fps). Video engine,
-grading pipeline and timeline are being built now.
+v0.1.0 is the first public build. On the roadmap: multi-clip timeline
+(stitch, split, text overlays, speed, music), 10-bit HEVC export and real
+HDR output transforms. See [TODO.md](TODO.md).
+
+## Install
+
+Grab the APK from [Releases](https://github.com/iluvfreebees/mclogsome/releases),
+sideload it (arm64-v8a, Android 8+), allow video access, then add your LUT
+folders from the gear icon on the home screen.
 
 ## Build
 
@@ -34,7 +56,9 @@ Requirements: JDK 17+, Android SDK 36, Gradle wrapper included.
 
 ```bash
 ./gradlew assembleDebug
+./gradlew assembleRelease
 ```
 
-Debug builds are arm64-v8a only and install on any modern Samsung Galaxy
-running Android 8+.
+Release builds pick up signing from
+`~/.config/mclogsome/release.properties` when present (kept outside the
+repo), and stay unsigned otherwise.

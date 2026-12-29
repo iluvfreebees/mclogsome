@@ -1,8 +1,19 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
 }
+
+// Release signing lives outside the repo (~/.config/mclogsome/release.properties,
+// 600 perms). Without it, release builds stay unsigned.
+val releaseProps = Properties()
+val releasePropsFile = file("/home/aditya/.config/mclogsome/release.properties")
+if (releasePropsFile.exists()) {
+    releasePropsFile.inputStream().use { releaseProps.load(it) }
+}
+val hasReleaseSigning = releaseProps.getProperty("storeFile") != null
 
 android {
     namespace = "com.mclogsome.app"
@@ -21,8 +32,22 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            if (hasReleaseSigning) {
+                storeFile = file(releaseProps.getProperty("storeFile"))
+                storePassword = releaseProps.getProperty("storePassword")
+                keyAlias = releaseProps.getProperty("keyAlias")
+                keyPassword = releaseProps.getProperty("keyPassword")
+            }
+        }
+    }
+
     buildTypes {
         release {
+            if (hasReleaseSigning) {
+                signingConfig = signingConfigs.getByName("release")
+            }
             isMinifyEnabled = false
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
