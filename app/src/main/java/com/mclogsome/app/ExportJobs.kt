@@ -55,6 +55,8 @@ class ExportJobState(
     val frameRateLabel: String,
     val includeAudio: Boolean,
     val bitrate: Int,
+    val trimStartMs: Long,
+    val trimEndMs: Long,
     val createdAt: Long
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
@@ -247,6 +249,8 @@ object ExportEngine {
         frameRateLabel: String,
         includeAudio: Boolean,
         bitrate: Int,
+        trimStartMs: Long,
+        trimEndMs: Long,
         snapshot: GradeExportSnapshot
     ): ExportJobState {
         init(context)
@@ -262,6 +266,8 @@ object ExportEngine {
             frameRateLabel = frameRateLabel,
             includeAudio = includeAudio,
             bitrate = bitrate,
+            trimStartMs = trimStartMs,
+            trimEndMs = trimEndMs,
             createdAt = System.currentTimeMillis()
         )
         snapshots[job.id] = snapshot
@@ -346,7 +352,8 @@ object ExportEngine {
             val mime = if (job.codec == "HEVC") MimeTypes.VIDEO_H265 else MimeTypes.VIDEO_H264
             val ok = exportVideo(
                 context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
-                job.frameRateLabel.toIntOrNull(), !job.includeAudio
+                job.frameRateLabel.toIntOrNull(), !job.includeAudio,
+                job.trimStartMs, job.trimEndMs
             ) { p ->
                 job.progress = p
                 if (totalFrames > 0) {
@@ -448,10 +455,23 @@ object ExportEngine {
         bitrate: Int,
         frameRate: Int?,
         removeAudio: Boolean,
+        clipStartMs: Long,
+        clipEndMs: Long,
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
-        val mediaItem = MediaItem.Builder().setUri(uri).build()
+        val mediaItemBuilder = MediaItem.Builder().setUri(uri)
+        if (clipStartMs > 0 || clipEndMs > 0) {
+            val clipBuilder = MediaItem.ClippingConfiguration.Builder()
+            if (clipStartMs > 0) {
+                clipBuilder.setStartPositionUs(clipStartMs * 1000L)
+            }
+            if (clipEndMs > 0) {
+                clipBuilder.setEndPositionUs(clipEndMs * 1000L)
+            }
+            mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
+        }
+        val mediaItem = mediaItemBuilder.build()
         val itemBuilder = EditedMediaItem.Builder(mediaItem)
             .setEffects(Effects(emptyList(), listOf(GradeExportEffect(snapshot))))
             .setRemoveAudio(removeAudio)
@@ -586,6 +606,8 @@ object ExportEngine {
             o.put("frameRateLabel", job.frameRateLabel)
             o.put("includeAudio", job.includeAudio)
             o.put("bitrate", job.bitrate)
+            o.put("trimStartMs", job.trimStartMs)
+            o.put("trimEndMs", job.trimEndMs)
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -618,6 +640,8 @@ object ExportEngine {
                     frameRateLabel = o.optString("frameRateLabel", "Source"),
                     includeAudio = o.optBoolean("includeAudio", true),
                     bitrate = o.optInt("bitrate", 0),
+                    trimStartMs = o.optLong("trimStartMs", 0L),
+                    trimEndMs = o.optLong("trimEndMs", 0L),
                     createdAt = o.optLong("createdAt", 0L)
                 ).apply {
                     status = runCatching {

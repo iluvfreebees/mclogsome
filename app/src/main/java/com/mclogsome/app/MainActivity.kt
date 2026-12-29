@@ -43,6 +43,7 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.background
@@ -61,6 +62,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -140,12 +142,14 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.changedToDown
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
@@ -314,7 +318,9 @@ internal data class EditSession(
     val techLutUri: String? = null,
     val techLutName: String? = null,
     val techIntensity: Float = 100f,
-    val output: String = "BT.709 SDR"
+    val output: String = "BT.709 SDR",
+    val trimStartMs: Long = 0L,
+    val trimEndMs: Long = 0L
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -429,7 +435,9 @@ internal fun loadSession(context: Context, videoUri: String): EditSession? {
             techLutUri = o.optString("techLutUri").ifEmpty { null },
             techLutName = o.optString("techLutName").ifEmpty { null },
             techIntensity = o.optDouble("techIntensity", 100.0).toFloat(),
-            output = o.optString("output").ifEmpty { "BT.709 SDR" }
+            output = o.optString("output").ifEmpty { "BT.709 SDR" },
+            trimStartMs = o.optLong("trimStartMs", 0L),
+            trimEndMs = o.optLong("trimEndMs", 0L)
         )
     } catch (e: Exception) {
         null
@@ -449,7 +457,9 @@ private fun saveSession(
     techLutUri: Uri? = null,
     techLutName: String? = null,
     techIntensity: Float = 100f,
-    output: String = "BT.709 SDR"
+    output: String = "BT.709 SDR",
+    trimStartMs: Long = 0L,
+    trimEndMs: Long = 0L
 ) {
     val o = JSONObject()
     o.put("exposure", grade.exposure.toDouble())
@@ -518,6 +528,8 @@ private fun saveSession(
     o.put("techLutName", techLutName ?: "")
     o.put("techIntensity", techIntensity.toDouble())
     o.put("output", output)
+    o.put("trimStartMs", trimStartMs)
+    o.put("trimEndMs", trimEndMs)
     sessionPrefs(context).edit()
         .putString(sessionKey(videoUri), o.toString())
         .apply()
@@ -1709,7 +1721,12 @@ private fun CurveEditor(
 }
 
 @Composable
-private fun PlaybackControls(player: ExoPlayer) {
+private fun PlaybackControls(
+    player: ExoPlayer,
+    trimStartMs: Long = 0L,
+    trimEndMs: Long = 0L,
+    onTrimChange: (Long, Long) -> Unit = { _, _ -> }
+) {
     var isPlaying by remember(player) { mutableStateOf(false) }
     var positionMs by remember(player) { mutableStateOf(0L) }
     var durationMs by remember(player) { mutableStateOf(0L) }
@@ -1724,10 +1741,18 @@ private fun PlaybackControls(player: ExoPlayer) {
             isPlaying = player.isPlaying
             val fr = player.videoFormat?.frameRate ?: 0f
             if (fr > 0f) fps = fr
+            // Keep playback inside the trim window.
+            val endBound = if (trimEndMs > 0) trimEndMs else durationMs
+            if (durationMs > 0 && endBound > trimStartMs &&
+                (positionMs >= endBound || positionMs < trimStartMs)
+            ) {
+                player.seekTo(trimStartMs)
+            }
             delay(50)
         }
     }
 
+    Column {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1775,6 +1800,155 @@ private fun PlaybackControls(player: ExoPlayer) {
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(start = 8.dp)
         )
+    }
+        TrimRangeBar(
+            durationMs = durationMs,
+            startMs = trimStartMs,
+            endMs = trimEndMs,
+            onChange = onTrimChange
+        )
+    }
+}
+
+@Composable
+private fun TrimRangeBar(
+    durationMs: Long,
+    startMs: Long,
+    endMs: Long,
+    onChange: (Long, Long) -> Unit
+) {
+    if (durationMs <= 0) return
+    val effectiveEnd = if (endMs > 0) endMs else durationMs
+    val minGap = 500L
+    val haptic = LocalHapticFeedback.current
+    var trackPx by remember { mutableStateOf(0f) }
+    val density = LocalDensity.current
+    val boxHeightPx = with(density) { 36.dp.toPx() }
+    val handlePx = with(density) { 20.dp.toPx() }
+    val trackHPx = with(density) { 6.dp.toPx() }
+    val startFrac = (startMs.toFloat() / durationMs).coerceIn(0f, 1f)
+    val endFrac = (effectiveEnd.toFloat() / durationMs).coerceIn(0f, 1f)
+    val currentStart by rememberUpdatedState(startMs)
+    val currentEnd by rememberUpdatedState(endMs)
+    val currentDuration by rememberUpdatedState(durationMs)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp)
+            .padding(top = 2.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "Trim",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "${formatDuration(startMs)} — ${formatDuration(effectiveEnd)}",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.primary,
+                fontWeight = FontWeight.SemiBold,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 10.dp)
+            )
+            if (startMs > 0 || endMs > 0) {
+                TextButton(onClick = { onChange(0, 0) }) {
+                    Text("Reset")
+                }
+            }
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(36.dp)
+                .onSizeChanged { trackPx = it.width.toFloat() }
+        ) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .fillMaxWidth()
+                    .height(6.dp)
+                    .clip(RoundedCornerShape(3.dp))
+                    .background(MaterialTheme.colorScheme.surfaceVariant)
+            )
+            if (trackPx > 0f) {
+                Box(
+                    modifier = Modifier
+                        .offset {
+                            IntOffset(
+                                (startFrac * trackPx).toInt(),
+                                ((boxHeightPx - trackHPx) / 2).toInt()
+                            )
+                        }
+                        .width(with(density) { (trackPx * (endFrac - startFrac)).toDp() })
+                        .height(6.dp)
+                        .clip(RoundedCornerShape(3.dp))
+                        .background(MaterialTheme.colorScheme.primary)
+                )
+                listOf(true, false).forEach { isStart ->
+                    val frac = if (isStart) startFrac else endFrac
+                    Box(
+                        modifier = Modifier
+                            .offset {
+                                IntOffset(
+                                    (frac * trackPx - handlePx / 2)
+                                        .toInt()
+                                        .coerceIn(
+                                            0,
+                                            maxOf(0, (trackPx - handlePx).toInt())
+                                        ),
+                                    ((boxHeightPx - handlePx) / 2).toInt()
+                                )
+                            }
+                            .size(20.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary)
+                            .border(2.dp, Color.White, CircleShape)
+                            .pointerInput(isStart) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        haptic.performHapticFeedback(
+                                            HapticFeedbackType.TextHandleMove
+                                        )
+                                    }
+                                ) { change, dragAmount ->
+                                    change.consume()
+                                    if (trackPx > 0f && currentDuration > 0) {
+                                        val curEnd = if (currentEnd > 0) {
+                                            currentEnd
+                                        } else {
+                                            currentDuration
+                                        }
+                                        val curFrac = (
+                                            if (isStart) currentStart else curEnd
+                                            ).toFloat() / currentDuration
+                                        val newFrac = (curFrac + dragAmount / trackPx)
+                                            .coerceIn(0f, 1f)
+                                        val newMs = (newFrac * currentDuration).toLong()
+                                        if (isStart) {
+                                            onChange(
+                                                minOf(newMs, curEnd - minGap)
+                                                    .coerceAtLeast(0),
+                                                currentEnd
+                                            )
+                                        } else {
+                                            val clamped = maxOf(
+                                                newMs, currentStart + minGap
+                                            )
+                                            onChange(
+                                                currentStart,
+                                                if (clamped >= currentDuration) 0L else clamped
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2903,6 +3077,12 @@ private fun EditorScreen(
     val colorGradeState = remember(target.uri) {
         mutableStateOf(initialSession?.colorGrade ?: ColorGradeState())
     }
+    val trimStartState = remember(target.uri) {
+        mutableStateOf(initialSession?.trimStartMs ?: 0L)
+    }
+    val trimEndState = remember(target.uri) {
+        mutableStateOf(initialSession?.trimEndMs ?: 0L)
+    }
     var techLutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.techLutUri?.let { Uri.parse(it) })
     }
@@ -3010,6 +3190,8 @@ private fun EditorScreen(
     val initialHslSnapshot = hslState.value
     val initialColorGradeSnapshot = colorGradeState.value
     val initialTechIntensitySnapshot = techIntensityState.value
+    val initialTrimStartSnapshot = trimStartState.value
+    val initialTrimEndSnapshot = trimEndState.value
     val initialOutputSnapshot = outputProfile
     val initialLutUriString = initialSession?.lutUri
     val initialTechLutUriString = initialSession?.techLutUri
@@ -3020,6 +3202,8 @@ private fun EditorScreen(
             hslState.value != initialHslSnapshot ||
             colorGradeState.value != initialColorGradeSnapshot ||
             techIntensityState.value != initialTechIntensitySnapshot ||
+            trimStartState.value != initialTrimStartSnapshot ||
+            trimEndState.value != initialTrimEndSnapshot ||
             outputProfile != initialOutputSnapshot ||
             lutUri?.toString() != initialLutUriString ||
             techLutUri?.toString() != initialTechLutUriString
@@ -3030,7 +3214,9 @@ private fun EditorScreen(
                 techLutUri = techLutUri,
                 techLutName = techLutName,
                 techIntensity = techIntensityState.value,
-                output = outputProfile
+                output = outputProfile,
+                trimStartMs = trimStartState.value,
+                trimEndMs = trimEndState.value
             )
         }
     }
@@ -3081,7 +3267,9 @@ private fun EditorScreen(
                 lutError = null
                 saveSession(
                     context, target.uri.toString(), gradeState.value, curvesState.value,
-                    cropState.value, hslState.value, colorGradeState.value, uri, lutName
+                    cropState.value, hslState.value, colorGradeState.value, uri, lutName,
+                    trimStartMs = trimStartState.value,
+                    trimEndMs = trimEndState.value
                 )
             }
         }
@@ -3469,7 +3657,16 @@ private fun EditorScreen(
                     }
             }
 
-            PlaybackControls(player)
+            PlaybackControls(
+                player = player,
+                trimStartMs = trimStartState.value,
+                trimEndMs = trimEndState.value,
+                onTrimChange = { s, e ->
+                    trimStartState.value = s
+                    trimEndState.value = e
+                    maybeSaveSession(gradeState.value, curvesState.value)
+                }
+            )
 
             // Drag handle: drag down to collapse back to the big video,
             // drag up to bring the controls panel up.
@@ -3716,6 +3913,7 @@ private fun EditorScreen(
                     context, target.uri, target.name, fileName,
                     exportCodec, outputProfile, exportQuality, exportResolution,
                     frameRateLabel, includeAudio, bitrate,
+                    trimStartState.value, trimEndState.value,
                     captureExportSnapshot()
                 )
             },

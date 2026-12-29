@@ -26,6 +26,7 @@
 - [x] Drag handle above tabs (drag down collapse / up expand, follows finger 1:1)
 - [x] Hold video 0.5s for original frame with haptic, no label
 - [x] Denoise/color-noise rework: temporal previous-frame blend (motion-masked, 3×3-averaged prev) + 5×5 bilateral luma + dedicated chroma blur — same shader in preview and export; queued exports auto-resume on launch
+- [x] Single-clip trim: dual-handle range bar under the seek bar, playback loops inside the trim, exports bake the clip (session + job persisted)
 
 ## Copied from the UNMCRAWSOME screen recording (1:1)
 
@@ -61,7 +62,7 @@
 
 ## Roadmap
 
-- [ ] Timeline editing: trim, split, stitch, text overlays, speed, music (Opus/MP3/FLAC)
+- [ ] Timeline editing: multi-clip stitch, split, text overlays, speed, music (Opus/MP3/FLAC) — single-clip trim done
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [ ] Adaptive denoise quality (live preview vs export pass)
 - [ ] Release signing + GitHub release APKs
