@@ -168,10 +168,10 @@ internal fun estimateBitrate(
         outH *= s
     }
     val bitsPerPixel = when (quality) {
-        "Original" -> 0.25f
-        "High" -> 0.18f
-        "Medium" -> 0.11f
-        else -> 0.06f
+        "Original" -> 0.32f
+        "High" -> 0.22f
+        "Medium" -> 0.13f
+        else -> 0.07f
     }
     val codecFactor = if (codec == "HEVC") 0.7f else 1f
     val raw = outW * outH * probe.fps.coerceIn(1f, 60f) * bitsPerPixel * codecFactor
@@ -463,7 +463,13 @@ object ExportEngine {
             val handler = android.os.Handler(android.os.Looper.getMainLooper())
             val encoderFactory = DefaultEncoderFactory.Builder(context)
                 .setRequestedVideoEncoderSettings(
-                    VideoEncoderSettings.Builder().setBitrate(bitrate).build()
+                    VideoEncoderSettings.Builder()
+                        .setBitrate(bitrate)
+                        .setBitrateMode(
+                            android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                        )
+                        .setiFrameIntervalSeconds(1f)
+                        .build()
                 )
                 .build()
             val transformer = Transformer.Builder(context)

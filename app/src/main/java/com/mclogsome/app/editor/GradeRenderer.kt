@@ -391,6 +391,10 @@ class GradeRenderer(
             "uDenoiseRadius",
             (frameWidth.toFloat() / 560f).coerceIn(1f, 6f)
         )
+        uniform1f(
+            "uDownscale",
+            frameWidth.toFloat() / boxWidth.coerceAtLeast(1).toFloat()
+        )
         uniform3f("uTintShadow", tintShadow)
         uniform3f("uTintMid", tintMid)
         uniform3f("uTintHigh", tintHigh)
@@ -676,6 +680,7 @@ class GradeRenderer(
             uniform mat4 uTexMatrix;
             uniform vec2 uTexel;
             uniform float uDenoiseRadius;
+            uniform float uDownscale;
             uniform int uRotStep;
 
             uniform float uExposure;
@@ -914,6 +919,19 @@ class GradeRenderer(
                 }
                 vec2 baseUv = cropUv(vUv);
                 vec3 color = sampleVideo(baseUv);
+                // Video textures have no mipmaps, so heavy downscales
+                // (small preview box, capped exports) alias badly.
+                // A 2x2 prefilter at the downscale footprint fixes the
+                // shimmer without touching 1:1 renders.
+                if (uDownscale > 1.5) {
+                    vec2 off = uTexel * uDownscale * 0.5;
+                    color = (
+                        sampleVideo(baseUv + vec2(off.x, off.y)) +
+                        sampleVideo(baseUv + vec2(-off.x, off.y)) +
+                        sampleVideo(baseUv + vec2(off.x, -off.y)) +
+                        sampleVideo(baseUv + vec2(-off.x, -off.y))
+                    ) * 0.25;
+                }
                 if (uChroma > 0.5) {
                     vec2 dir = (vUv - 0.5) * uChroma * 0.0004;
                     color.r = sampleVideo(baseUv + dir).r;
@@ -1218,6 +1236,17 @@ class GradeRenderer(
                     float shadowMask = 1.0 - luma(color) * 0.6;
                     color += n * uGrain * 0.004 * shadowMask;
                 }
+
+                // Interleaved-gradient dither: breaks up 8-bit banding
+                // in flat LOG gradients at ±0.5 code value (invisible
+                // elsewhere).
+                float ign = fract(
+                    52.9829189 * fract(
+                        0.06711056 * gl_FragCoord.x +
+                        0.00583715 * gl_FragCoord.y
+                    )
+                );
+                color += (ign - 0.5) / 255.0;
 
                 outColor = vec4(clamp(color, 0.0, 1.0), 1.0);
             }

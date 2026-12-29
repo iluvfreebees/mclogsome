@@ -189,6 +189,10 @@ private class GradeExportShaderProgram(
             "uDenoiseRadius",
             (inWidth.toFloat() / 560f).coerceIn(1f, 6f)
         )
+        uniform1f(
+            "uDownscale",
+            inWidth.toFloat() / outWidth.coerceAtLeast(1).toFloat()
+        )
         uniform3f("uTintShadow", snapshot.tintShadow)
         uniform3f("uTintMid", snapshot.tintMid)
         uniform3f("uTintHigh", snapshot.tintHigh)
