@@ -25,6 +25,7 @@
 - [x] Pinch zoom on video (pinch back out returns to original framing)
 - [x] Drag handle above tabs (drag down collapse / up expand, follows finger 1:1)
 - [x] Hold video 0.5s for original frame with haptic, no label
+- [x] Denoise/color-noise rework: temporal previous-frame blend (motion-masked, 3×3-averaged prev) + 5×5 bilateral luma + dedicated chroma blur — same shader in preview and export; queued exports auto-resume on launch
 
 ## Copied from the UNMCRAWSOME screen recording (1:1)
 

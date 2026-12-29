@@ -2418,7 +2418,7 @@ private fun DenoisePanel(gradeState: MutableState<GradeState>) {
     SliderRow("Denoise", grade.denoise, 0f..100f) { gradeState.value = grade.copy(denoise = it) }
     SliderRow("Color denoise", grade.colorDenoise, 0f..100f) { gradeState.value = grade.copy(colorDenoise = it) }
     Text(
-        text = "Live GPU denoise while editing; the full-quality pass runs at export.",
+        text = "Temporal (previous-frame) plus spatial GPU denoise; the same pass bakes into exports.",
         style = MaterialTheme.typography.bodySmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = Modifier.padding(top = 10.dp)

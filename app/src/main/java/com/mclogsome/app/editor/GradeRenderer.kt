@@ -133,6 +133,12 @@ class GradeRenderer(
     private val lutTextureId = IntArray(1)
     private val curveTextureId = IntArray(1)
     private val techLutTextureId = IntArray(1)
+    private val prevTextureId = IntArray(1)
+    private val prevFboId = IntArray(1)
+    private var copyProgram: Int = 0
+    private var prevWidth: Int = 0
+    private var prevHeight: Int = 0
+    private var hasPrevFrame: Boolean = false
     private var hasLut: Boolean = false
     private var hasTechLut: Boolean = false
     private val transformMatrix = FloatArray(16)
@@ -165,6 +171,25 @@ class GradeRenderer(
             // Already released.
         }
         surfaceTexture = null
+        hasPrevFrame = false
+        try {
+            if (copyProgram != 0) {
+                GLES20.glDeleteProgram(copyProgram)
+                copyProgram = 0
+            }
+            if (prevTextureId[0] != 0) {
+                GLES20.glDeleteTextures(1, prevTextureId, 0)
+                prevTextureId[0] = 0
+            }
+            if (prevFboId[0] != 0) {
+                GLES20.glDeleteFramebuffers(1, prevFboId, 0)
+                prevFboId[0] = 0
+            }
+        } catch (e: Exception) {
+            // GL context may already be gone.
+        }
+        prevWidth = 0
+        prevHeight = 0
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -235,6 +260,15 @@ class GradeRenderer(
             GLES20.GL_CLAMP_TO_EDGE
         )
 
+        // Previous-frame store for temporal denoise (display-oriented
+        // copy of the raw input, refreshed after every graded draw).
+        GLES20.glGenTextures(1, prevTextureId, 0)
+        GLES20.glGenFramebuffers(1, prevFboId, 0)
+        copyProgram = buildProgram(VERTEX_SHADER, COPY_FRAGMENT_SHADER)
+        prevWidth = 0
+        prevHeight = 0
+        hasPrevFrame = false
+
         val st = SurfaceTexture(videoTextureId[0])
         surfaceTexture = st
         st.setOnFrameAvailableListener(
@@ -304,6 +338,16 @@ class GradeRenderer(
         val texelY = if (frameHeight > 0) 1f / frameHeight else 1f / 1080f
         uniform2f("uTexel", texelX, texelY)
 
+        val swapped = rotationDegrees == 90 || rotationDegrees == 270
+        val dispW = if (swapped) frameHeight else frameWidth
+        val dispH = if (swapped) frameWidth else frameHeight
+        if (copyProgram != 0 && dispW > 0 && dispH > 0 &&
+            (dispW != prevWidth || dispH != prevHeight)
+        ) {
+            allocatePrevTexture(dispW, dispH)
+        }
+        val hadPrev = hasPrevFrame && copyProgram != 0 && prevWidth > 0
+
         val rotStep = when (((rotationDegrees % 360) + 360) % 360) {
             90 -> 1
             180 -> 2
@@ -343,7 +387,10 @@ class GradeRenderer(
         uniform1f("uFlareSoftness", u.flareSoftness)
         uniform1f("uFlareSharpness", u.flareSharpness)
         uniform1f("uFlareTemp", u.flareTemp)
-        uniform1f("uDenoiseRadius", maxOf(1f, frameWidth.toFloat() / boxWidth.coerceAtLeast(1).toFloat()))
+        uniform1f(
+            "uDenoiseRadius",
+            (frameWidth.toFloat() / 560f).coerceIn(1f, 6f)
+        )
         uniform3f("uTintShadow", tintShadow)
         uniform3f("uTintMid", tintMid)
         uniform3f("uTintHigh", tintHigh)
@@ -366,6 +413,12 @@ class GradeRenderer(
         uniform1f("uHasTech", if (hasTechLut) 1f else 0f)
         uniform1f("uTechIntensity", techIntensity)
         uniform1f("uHasLut", if (hasLut) 1f else 0f)
+        uniform1f("uHasPrev", if (hadPrev) 1f else 0f)
+        uniform2f(
+            "uPrevTexel",
+            if (prevWidth > 0) 1f / prevWidth else 0f,
+            if (prevHeight > 0) 1f / prevHeight else 0f
+        )
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId[0])
@@ -379,8 +432,82 @@ class GradeRenderer(
         GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, techLutTextureId[0])
         uniform1i("uTechLut", 3)
 
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE4)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTextureId[0])
+        uniform1i("uPrevTex", 4)
+
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+
+        // Refresh the previous-frame store with this frame's raw input
+        // (display-oriented, same transform the grade pass samples).
+        if (copyProgram != 0 && prevWidth > 0 && prevFboId[0] != 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
+            GLES20.glViewport(0, 0, prevWidth, prevHeight)
+            GLES20.glUseProgram(copyProgram)
+            GLES30.glBindVertexArray(vao)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId[0])
+            val texLoc = GLES20.glGetUniformLocation(copyProgram, "uTexture")
+            if (texLoc >= 0) GLES20.glUniform1i(texLoc, 0)
+            val matLoc = GLES20.glGetUniformLocation(copyProgram, "uTexMatrix")
+            if (matLoc >= 0) {
+                GLES20.glUniformMatrix4fv(matLoc, 1, false, transformMatrix, 0)
+            }
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindVertexArray(0)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, boxWidth, boxHeight)
+            hasPrevFrame = true
+        }
+    }
+
+    private fun allocatePrevTexture(width: Int, height: Int) {
+        if (prevTextureId[0] == 0 || prevFboId[0] == 0) return
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTextureId[0])
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            prevTextureId[0],
+            0
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        prevWidth = width
+        prevHeight = height
+        hasPrevFrame = false
     }
 
     private fun uploadCurveTexture() {
@@ -524,6 +651,20 @@ class GradeRenderer(
             }
         """
 
+        const val COPY_FRAGMENT_SHADER = """
+            #version 300 es
+            #extension GL_OES_EGL_image_external_essl3 : require
+            precision highp float;
+            uniform samplerExternalOES uTexture;
+            uniform mat4 uTexMatrix;
+            in vec2 vUv;
+            out vec4 outColor;
+            void main() {
+                vec2 tuv = (uTexMatrix * vec4(vUv, 0.0, 1.0)).xy;
+                outColor = vec4(texture(uTexture, tuv).rgb, 1.0);
+            }
+        """
+
         val FRAGMENT_SHADER = """
             #version 300 es
             #extension GL_OES_EGL_image_external_essl3 : require
@@ -591,6 +732,9 @@ class GradeRenderer(
             uniform float uHasTech;
             uniform float uTechIntensity;
             uniform float uHasLut;
+            uniform sampler2D uPrevTex;
+            uniform float uHasPrev;
+            uniform vec2 uPrevTexel;
 
             in vec2 vUv;
             out vec4 outColor;
@@ -612,20 +756,62 @@ class GradeRenderer(
                 return texture(uTexture, rotUv(tuv, uRotStep)).rgb;
             }
 
+            vec3 toYcbcr(vec3 c) {
+                float y = luma(c);
+                return vec3(y, c.b - y, c.r - y);
+            }
+
+            vec3 fromYcbcr(vec3 ycc) {
+                float r = ycc.x + ycc.z;
+                float b = ycc.x + ycc.y;
+                float g = (ycc.x - 0.2126 * r - 0.0722 * b) / 0.7152;
+                return vec3(r, g, b);
+            }
+
+            // 5x5 bilateral: spatial falloff x color-distance range
+            // kernel. The wider range sigma (40, was 90) matters in LOG
+            // shadows, where neighbouring noise pixels differ enough
+            // that a tight kernel refuses to average them.
             vec3 edgePreservingBlur(vec3 center, vec2 centerUv) {
                 vec3 sum = center;
                 float wsum = 1.0;
-                for (int dx = -1; dx <= 1; dx++) {
-                    for (int dy = -1; dy <= 1; dy++) {
+                for (int dx = -2; dx <= 2; dx++) {
+                    for (int dy = -2; dy <= 2; dy++) {
                         if (dx == 0 && dy == 0) continue;
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * uDenoiseRadius);
                         float dist = length(s - center);
-                        float w = exp(-dist * dist * 90.0);
+                        float spatial = exp(-float(dx * dx + dy * dy) * 0.22);
+                        float w = spatial * exp(-dist * dist * 40.0);
                         sum += s * w;
                         wsum += w;
                     }
                 }
                 return sum / wsum;
+            }
+
+            // Strong chroma-only blur for color noise: averages Cb/Cr
+            // over a 5x5 neighborhood, stopped at luma edges so color
+            // bleeding across edges stays minimal. Luma untouched.
+            vec3 chromaBlur(vec3 center, vec2 centerUv) {
+                vec3 centerYcc = toYcbcr(center);
+                vec2 chromaSum = centerYcc.yz;
+                float wsum = 1.0;
+                float stepPx = uDenoiseRadius * 1.5;
+                for (int dx = -2; dx <= 2; dx++) {
+                    for (int dy = -2; dy <= 2; dy++) {
+                        if (dx == 0 && dy == 0) continue;
+                        vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * stepPx);
+                        vec3 sYcc = toYcbcr(s);
+                        float lumaDiff = abs(sYcc.x - centerYcc.x);
+                        float spatial = exp(-float(dx * dx + dy * dy) * 0.18);
+                        float w = spatial * exp(-lumaDiff * lumaDiff * 60.0);
+                        chromaSum += sYcc.yz * w;
+                        wsum += w;
+                    }
+                }
+                vec3 outYcc = centerYcc;
+                outYcc.yz = chromaSum / wsum;
+                return fromYcbcr(outYcc);
             }
 
             float hue2rgb(float p, float q, float t) {
@@ -734,18 +920,62 @@ class GradeRenderer(
                     color.b = sampleVideo(baseUv - dir).b;
                 }
 
-                // Denoise first, before grading amplifies the noise. The
-                // same edge-preserving blur feeds denoise / color denoise /
-                // the artistic blur effect.
+                // Denoise first, before grading amplifies the noise.
+                // Temporal pass first (previous raw frame, motion-masked),
+                // then spatial bilateral (luma detail) and a dedicated
+                // chroma blur (color noise). The bilateral blur also
+                // feeds the artistic blur effect.
                 if (uDenoise > 0.5 || uColorDenoise > 0.5 || uBlurFx > 0.5) {
+                    if (uHasPrev > 0.5 && (uDenoise > 0.5 || uColorDenoise > 0.5)) {
+                        vec3 curYcc = toYcbcr(color);
+                        float dLuma = 1.0;
+                        float dChroma = 1.0;
+                        vec3 prevSum = vec3(0.0);
+                        for (int dx = -1; dx <= 1; dx++) {
+                            for (int dy = -1; dy <= 1; dy++) {
+                                vec3 p = texture(
+                                    uPrevTex,
+                                    baseUv + vec2(float(dx), float(dy)) * uPrevTexel
+                                ).rgb;
+                                vec3 pYcc = toYcbcr(p);
+                                prevSum += pYcc;
+                                dLuma = min(dLuma, abs(pYcc.x - curYcc.x));
+                                dChroma = min(
+                                    dChroma,
+                                    length(pYcc.yz - curYcc.yz)
+                                );
+                            }
+                        }
+                        // 3x3-averaged previous frame: blending toward
+                        // this (instead of the single previous pixel)
+                        // cuts noise far harder on static areas while
+                        // the motion mask above still protects movement.
+                        vec3 prevYcc = prevSum / 9.0;
+                        float motionL = smoothstep(0.015, 0.10, dLuma);
+                        float motionC = smoothstep(0.02, 0.14, dChroma);
+                        vec3 blended = curYcc;
+                        if (uDenoise > 0.5) {
+                            float tw = clamp(uDenoise / 100.0, 0.0, 1.0) *
+                                0.9 * (1.0 - motionL);
+                            blended.x = mix(blended.x, prevYcc.x, tw);
+                        }
+                        if (uColorDenoise > 0.5) {
+                            float tw = clamp(uColorDenoise / 100.0, 0.0, 1.0) *
+                                0.9 * (1.0 - motionC);
+                            blended.yz = mix(blended.yz, prevYcc.yz, tw);
+                        }
+                        color = fromYcbcr(blended);
+                    }
                     vec3 blurred = edgePreservingBlur(color, baseUv);
                     if (uDenoise > 0.5) {
                         color = mix(color, blurred, clamp(uDenoise / 100.0, 0.0, 1.0) * 0.9);
                     }
                     if (uColorDenoise > 0.5) {
-                        float l = max(luma(color), 0.001);
-                        vec3 chromaOnly = blurred * (l / max(luma(blurred), 0.001));
-                        color = mix(color, chromaOnly, clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.8);
+                        vec3 chromaClean = chromaBlur(color, baseUv);
+                        color = mix(
+                            color, chromaClean,
+                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.95
+                        );
                     }
                     if (uBlurFx > 0.5) {
                         color = mix(color, blurred, clamp(uBlurFx / 100.0, 0.0, 1.0) * 0.85);

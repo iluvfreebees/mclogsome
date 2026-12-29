@@ -41,6 +41,17 @@ class GradeExportSnapshot(
     val shortEdgeCap: Int?
 )
 
+private const val COPY_FRAGMENT = """
+    #version 300 es
+    precision highp float;
+    uniform sampler2D uTexture;
+    in vec2 vUv;
+    out vec4 outColor;
+    void main() {
+        outColor = vec4(texture(uTexture, vUv).rgb, 1.0);
+    }
+"""
+
 /** Media3 video effect that runs the exact preview grading shader. */
 class GradeExportEffect(private val snapshot: GradeExportSnapshot) : GlEffect {
     override fun toGlShaderProgram(
@@ -68,6 +79,12 @@ private class GradeExportShaderProgram(
     private val lutTextureId = IntArray(1)
     private val techLutTextureId = IntArray(1)
     private val curveTextureId = IntArray(1)
+    private val prevTextureId = IntArray(1)
+    private val prevFboId = IntArray(1)
+    private var copyProgram: Int = 0
+    private var prevAllocW = 0
+    private var prevAllocH = 0
+    private var hasPrev = false
     private var hasLut = false
     private var hasTechLut = false
     private var inWidth = 0
@@ -100,6 +117,11 @@ private class GradeExportShaderProgram(
         outWidth = evenDim(w)
         outHeight = evenDim(h)
         ensureGlInit()
+        if (copyProgram != 0 && inputWidth > 0 && inputHeight > 0 &&
+            (inputWidth != prevAllocW || inputHeight != prevAllocH)
+        ) {
+            allocatePrevTexture(inputWidth, inputHeight)
+        }
         return Size(outWidth, outHeight)
     }
 
@@ -118,6 +140,7 @@ private class GradeExportShaderProgram(
             outWidth = inWidth
             outHeight = inHeight
         }
+        val hadPrev = hasPrev && copyProgram != 0 && prevAllocW > 0
         val u = snapshot.uniforms
         GLES20.glDisable(GLES20.GL_DEPTH_TEST)
         GLES20.glDisable(GLES20.GL_BLEND)
@@ -164,7 +187,7 @@ private class GradeExportShaderProgram(
         uniform1f("uFlareTemp", u.flareTemp)
         uniform1f(
             "uDenoiseRadius",
-            maxOf(1f, inWidth.toFloat() / outWidth.coerceAtLeast(1).toFloat())
+            (inWidth.toFloat() / 560f).coerceIn(1f, 6f)
         )
         uniform3f("uTintShadow", snapshot.tintShadow)
         uniform3f("uTintMid", snapshot.tintMid)
@@ -188,6 +211,12 @@ private class GradeExportShaderProgram(
         uniform1f("uHasTech", if (hasTechLut) 1f else 0f)
         uniform1f("uTechIntensity", snapshot.techIntensity)
         uniform1f("uHasLut", if (hasLut) 1f else 0f)
+        uniform1f("uHasPrev", if (hadPrev) 1f else 0f)
+        uniform2f(
+            "uPrevTexel",
+            if (prevAllocW > 0) 1f / prevAllocW else 0f,
+            if (prevAllocH > 0) 1f / prevAllocH else 0f
+        )
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
         GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId[0])
@@ -201,8 +230,30 @@ private class GradeExportShaderProgram(
         GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, techLutTextureId[0])
         uniform1i("uTechLut", 3)
 
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE4)
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTextureId[0])
+        uniform1i("uPrevTex", 4)
+
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
+
+        // Refresh the previous-frame store with this frame's raw input
+        // for the next frame's temporal denoise.
+        if (copyProgram != 0 && prevFboId[0] != 0 && prevAllocW > 0) {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
+            GLES20.glViewport(0, 0, prevAllocW, prevAllocH)
+            GLES20.glUseProgram(copyProgram)
+            GLES30.glBindVertexArray(vao)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, inputTextureId)
+            val texLoc = GLES20.glGetUniformLocation(copyProgram, "uTexture")
+            if (texLoc >= 0) GLES20.glUniform1i(texLoc, 0)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES30.glBindVertexArray(0)
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            GLES20.glViewport(0, 0, outWidth, outHeight)
+            hasPrev = true
+        }
     }
 
     override fun release() {
@@ -218,6 +269,21 @@ private class GradeExportShaderProgram(
             GLES20.glDeleteTextures(1, lutTextureId, 0)
             GLES20.glDeleteTextures(1, techLutTextureId, 0)
             GLES20.glDeleteTextures(1, curveTextureId, 0)
+            if (copyProgram != 0) {
+                GLES20.glDeleteProgram(copyProgram)
+                copyProgram = 0
+            }
+            if (prevTextureId[0] != 0) {
+                GLES20.glDeleteTextures(1, prevTextureId, 0)
+                prevTextureId[0] = 0
+            }
+            if (prevFboId[0] != 0) {
+                GLES20.glDeleteFramebuffers(1, prevFboId, 0)
+                prevFboId[0] = 0
+            }
+            hasPrev = false
+            prevAllocW = 0
+            prevAllocH = 0
         } catch (e: Exception) {
             // GL context may already be gone.
         }
@@ -269,6 +335,85 @@ private class GradeExportShaderProgram(
         hasLut = uploadLutTexture(lutTextureId[0], snapshot.lutData)
         hasTechLut = uploadLutTexture(techLutTextureId[0], snapshot.techLutData)
         uploadCurveTexture()
+
+        GLES20.glGenTextures(1, prevTextureId, 0)
+        GLES20.glGenFramebuffers(1, prevFboId, 0)
+        copyProgram = buildCopyProgram()
+        prevAllocW = 0
+        prevAllocH = 0
+        hasPrev = false
+    }
+
+    private fun allocatePrevTexture(width: Int, height: Int) {
+        if (prevTextureId[0] == 0 || prevFboId[0] == 0) return
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, prevTextureId[0])
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MIN_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_MAG_FILTER,
+            GLES20.GL_LINEAR
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_S,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexParameteri(
+            GLES20.GL_TEXTURE_2D,
+            GLES20.GL_TEXTURE_WRAP_T,
+            GLES20.GL_CLAMP_TO_EDGE
+        )
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES30.GL_RGBA8,
+            width,
+            height,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            prevTextureId[0],
+            0
+        )
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        prevAllocW = width
+        prevAllocH = height
+        hasPrev = false
+    }
+
+    private fun buildCopyProgram(): Int {
+        val vertex = compileShader(GLES20.GL_VERTEX_SHADER, GradeRenderer.VERTEX_SHADER)
+        if (vertex == 0) return 0
+        val frag = compileShader(GLES20.GL_FRAGMENT_SHADER, COPY_FRAGMENT)
+        if (frag == 0) {
+            GLES20.glDeleteShader(vertex)
+            return 0
+        }
+        val prog = GLES20.glCreateProgram()
+        if (prog == 0) return 0
+        GLES20.glAttachShader(prog, vertex)
+        GLES20.glAttachShader(prog, frag)
+        GLES20.glLinkProgram(prog)
+        GLES20.glDeleteShader(vertex)
+        GLES20.glDeleteShader(frag)
+        val status = IntArray(1)
+        GLES20.glGetProgramiv(prog, GLES20.GL_LINK_STATUS, status, 0)
+        if (status[0] == 0) {
+            GLES20.glDeleteProgram(prog)
+            return 0
+        }
+        return prog
     }
 
     private fun buildProgram(): Int {

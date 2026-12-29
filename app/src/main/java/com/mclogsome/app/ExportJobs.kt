@@ -228,6 +228,11 @@ object ExportEngine {
             }
         }
         jobs.addAll(restored)
+        // Resume anything left queued by a previous session (unless
+        // manual queue processing is on).
+        if (!manualQueueEnabled(context) && hasQueued()) {
+            processQueue()
+        }
     }
 
     fun enqueue(
