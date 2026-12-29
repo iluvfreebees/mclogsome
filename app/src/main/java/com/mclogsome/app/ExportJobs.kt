@@ -7,6 +7,8 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.net.Uri
 import android.os.Build
+import android.media.MediaCodecInfo
+import android.media.metrics.LogSessionId
 import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.MediaStore
@@ -15,10 +17,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
+import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.effect.CanvasOverlay
 import androidx.media3.effect.OverlayEffect
+import androidx.media3.transformer.Codec
+import androidx.media3.transformer.DefaultCodec
 import androidx.media3.transformer.Composition
 import androidx.media3.transformer.DefaultEncoderFactory
 import androidx.media3.transformer.EditedMediaItem
@@ -60,6 +67,139 @@ fun outputOetfForProfile(profile: String): Float = when (profile) {
 }
 
 fun isHdrProfile(profile: String): Boolean = outputOetfForProfile(profile) > 0.5f
+
+/** BT.2020 + PQ/HLG limited-range ColorInfo for an HDR output pill. */
+fun hdrColorInfoForProfile(profile: String): ColorInfo? = when (profile) {
+    "BT.2100 PQ" -> ColorInfo.Builder()
+        .setColorSpace(C.COLOR_SPACE_BT2020)
+        .setColorTransfer(C.COLOR_TRANSFER_ST2084)
+        .setColorRange(C.COLOR_RANGE_LIMITED)
+        .build()
+    "BT.2100 HLG" -> ColorInfo.Builder()
+        .setColorSpace(C.COLOR_SPACE_BT2020)
+        .setColorTransfer(C.COLOR_TRANSFER_HLG)
+        .setColorRange(C.COLOR_RANGE_LIMITED)
+        .build()
+    else -> null
+}
+
+/**
+ * Decorating encoder factory that rewrites the video Format's
+ * ColorInfo to HDR before the default factory builds the encoder
+ * MediaFormat — this is what actually tags the bitstream (SPS VUI).
+ */
+private class HdrTaggingEncoderFactory(
+    private val delegate: Codec.EncoderFactory,
+    private val hdrColorInfo: ColorInfo
+) : Codec.EncoderFactory {
+    override fun createForVideoEncoding(
+        format: Format,
+        logSessionId: LogSessionId?
+    ): Codec {
+        val tagged = format.buildUpon().setColorInfo(hdrColorInfo).build()
+        return delegate.createForVideoEncoding(tagged, logSessionId)
+    }
+
+    override fun createForAudioEncoding(
+        format: Format,
+        logSessionId: LogSessionId?
+    ): Codec = delegate.createForAudioEncoding(format, logSessionId)
+
+    override fun audioNeedsEncoding(): Boolean = delegate.audioNeedsEncoding()
+
+    override fun videoNeedsEncoding(): Boolean = delegate.videoNeedsEncoding()
+}
+
+/** Qualcomm's plain HEVC encoder component name, if present. */
+private fun findPlainHevcEncoderName(): String? {
+    try {
+        val list = android.media.MediaCodecList(
+            android.media.MediaCodecList.ALL_CODECS
+        )
+        for (info in list.codecInfos) {
+            if (info.isEncoder && info.name == "c2.qti.hevc.encoder") {
+                return info.name
+            }
+        }
+    } catch (e: Exception) {
+        AppLog.add("findPlainHevcEncoderName failed: ${e.message}")
+    }
+    return null
+}
+
+/**
+ * Direct encoder factory for HDR jobs on Qualcomm parts. Media3's
+ * DefaultEncoderFactory rejects/downscales here: with PQ/HLG
+ * ColorInfo it selects `c2.qti.hevc.encoder.hdr` (frame height capped
+ * at 2176, silently downscaling open-gate sources), while its
+ * capability filtering refuses the plain `c2.qti.hevc.encoder` even
+ * though MediaCodec itself accepts Main10 + PQ/HLG at full size
+ * (verified on-device). Configure that encoder directly instead.
+ */
+private class DirectHdrEncoderFactory(
+    private val context: Context,
+    private val hdrColorInfo: ColorInfo,
+    private val bitrate: Int,
+    private val bitrateMode: Int,
+    private val encoderName: String,
+    private val audioDelegate: Codec.EncoderFactory
+) : Codec.EncoderFactory {
+    override fun createForVideoEncoding(
+        format: Format,
+        logSessionId: LogSessionId?
+    ): Codec {
+        val mediaFormat = android.media.MediaFormat().apply {
+            setString(android.media.MediaFormat.KEY_MIME, MimeTypes.VIDEO_H265)
+            setInteger(android.media.MediaFormat.KEY_WIDTH, format.width)
+            setInteger(android.media.MediaFormat.KEY_HEIGHT, format.height)
+            setInteger("bitrate", bitrate)
+            setInteger("bitrate-mode", bitrateMode)
+            val fps = format.frameRate
+            setFloat(
+                android.media.MediaFormat.KEY_FRAME_RATE,
+                if (fps > 0f && fps < 1000f) fps else 30f
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_PROFILE,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_LEVEL,
+                android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_STANDARD,
+                hdrColorInfo.colorSpace
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_TRANSFER,
+                hdrColorInfo.colorTransfer
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_RANGE,
+                hdrColorInfo.colorRange
+            )
+            setInteger(
+                android.media.MediaFormat.KEY_COLOR_FORMAT,
+                MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
+            )
+            setFloat(android.media.MediaFormat.KEY_I_FRAME_INTERVAL, 1f)
+        }
+        val taggedFormat = format.buildUpon().setColorInfo(hdrColorInfo).build()
+        return DefaultCodec(
+            context, taggedFormat, mediaFormat, encoderName, false, null
+        )
+    }
+
+    override fun createForAudioEncoding(
+        format: Format,
+        logSessionId: LogSessionId?
+    ): Codec = audioDelegate.createForAudioEncoding(format, logSessionId)
+
+    override fun audioNeedsEncoding(): Boolean = audioDelegate.audioNeedsEncoding()
+
+    override fun videoNeedsEncoding(): Boolean = audioDelegate.videoNeedsEncoding()
+}
 
 enum class ExportStatus { QUEUED, RENDERING, DONE, FAILED, CANCELLED }
 
@@ -979,7 +1119,8 @@ object ExportEngine {
         }
         return runTransformerExport(
             context, videoMime, bitrate, onProgress, starter, bitrateMode,
-            hdrProfile = if (isHdrProfile(outputProfile)) outputProfile else null
+            hdrProfile = if (isHdrProfile(outputProfile)) outputProfile else null,
+            hdrColorInfo = hdrColorInfoForProfile(outputProfile)
         )
     }
 
@@ -990,7 +1131,8 @@ object ExportEngine {
         onProgress: (Int) -> Unit,
         starter: (Transformer) -> Unit,
         bitrateMode: Int = android.media.MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR,
-        hdrProfile: String? = null
+        hdrProfile: String? = null,
+        hdrColorInfo: ColorInfo? = null
     ): Boolean = suspendCancellableCoroutine { cont ->
         val handler = android.os.Handler(android.os.Looper.getMainLooper())
         val settingsBuilder = VideoEncoderSettings.Builder()
@@ -998,13 +1140,13 @@ object ExportEngine {
             .setBitrateMode(bitrateMode)
             .setiFrameIntervalSeconds(1f)
         if (hdrProfile != null) {
-            // 10-bit HEVC: HDR10 profile for PQ, Main10 for HLG. Level
-            // 5.1 covers 4K-class open-gate sources at <=60fps.
-            val profile = if (hdrProfile == "BT.2100 PQ") {
-                android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10HDR10
-            } else {
+            // 10-bit HEVC Main10 for both flavours. (Main10HDR10 selects
+            // Qualcomm's .hdr encoder variant whose size range caps
+            // height ~2176 and silently downscales open-gate sources;
+            // plain Main10 + PQ/HLG ColorInfo tags correctly at full
+            // resolution.) Level 5.1 covers 4K-class sources at <=60fps.
+            val profile =
                 android.media.MediaCodecInfo.CodecProfileLevel.HEVCProfileMain10
-            }
             settingsBuilder.setEncodingProfileLevel(
                 profile,
                 android.media.MediaCodecInfo.CodecProfileLevel.HEVCMainTierLevel51
@@ -1014,9 +1156,32 @@ object ExportEngine {
         val encoderFactory = DefaultEncoderFactory.Builder(context)
             .setRequestedVideoEncoderSettings(settingsBuilder.build())
             .build()
-        val transformer = Transformer.Builder(context)
+        val effectiveEncoderFactory = if (hdrColorInfo != null) {
+            val plainEncoder = findPlainHevcEncoderName()
+            if (plainEncoder != null) {
+                DirectHdrEncoderFactory(
+                    context, hdrColorInfo, bitrate, bitrateMode,
+                    plainEncoder, encoderFactory
+                )
+            } else {
+                HdrTaggingEncoderFactory(encoderFactory, hdrColorInfo)
+            }
+        } else {
+            encoderFactory
+        }
+        val transformerBuilder = Transformer.Builder(context)
             .setVideoMimeType(videoMime)
-            .setEncoderFactory(encoderFactory)
+            .setEncoderFactory(effectiveEncoderFactory)
+        // NOTE: no frame-processor factory here — overriding the
+        // processor output ColorInfo makes Media3 linearize textures
+        // before effects (working space), which double-gammas the
+        // grade shader. The encoder factory below is the only tagger:
+        // processor stays on the SDR path, shader applies the OETF,
+        // and the encoder MediaFormat carries BT.2020/HDR.
+        if (hdrColorInfo != null) {
+            AppLog.add("HDR pipeline: encoder ColorInfo override")
+        }
+        val transformer = transformerBuilder
             .addListener(object : Transformer.Listener {
                 override fun onCompleted(composition: Composition, result: ExportResult) {
                     if (cont.isActive) cont.resume(true)

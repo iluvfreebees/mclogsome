@@ -43,7 +43,7 @@
 - [x] Dedicated Export page with full tuning: source info, output, codec/quality/bitrate slider, frame rate, resolution, audio keep/none, destination folder, editable file name, size estimate; live render stats (progress %, render fps, frames done/total, elapsed, ETA)
 - [x] Moving red/blue aurora waves behind the Export page
 - [ ] Proxy actually drives timeline scrubbing (lands with the timeline milestone)
-- [ ] Output pills drive an actual output transform (HLG/PQ tone mapping) — currently recorded on the job and baked into the file name tag
+- [x] Output pills drive an actual output transform (HLG/PQ: shader OETF after linearize + BT.709→2020 primaries, BT.2020-tagged Main10 encode; SDR pills unchanged 8-bit)
 - Not copied (intentional): MCRAW/RAW modes and DCP repository — McLogsome is LOG-only
 
 ## Recently done
@@ -68,10 +68,10 @@
 - [x] Background music for timeline and single-clip exports: pick an audio file (Opus/MP3/FLAC…), loops underneath, volume 0–200%
 - [x] Timeline per-clip trim/speed UI (expand a clip) + split at midpoint; clip trim/speed captured from the editor session at add time and persisted per clip
 - [x] Bitrate "Source" copies the shot bitrate (probed via extractor/MediaStore size÷duration); Original = 100% of it, High/Medium/Low = 55/30/15%; Custom slider to 120Mbps
-- [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
+- [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC/HDR verified on S25+ (see Roadmap)
 - [x] Denoise quality tiers Light/Standard/Heavy for luma + colour (Heavy: 7×7 taps, wider sigma, stronger temporal; slower, cleaner); adaptive preview scaling + dynamic resolution removed — preview is always full quality (supersedes the earlier adaptive/DRS approach)
 - [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)
-- [ ] 10-bit HEVC / HDR (HLG/PQ) output — see research notes
+- [x] 10-bit HEVC / HDR (HLG/PQ) output — verified on Galaxy S25+ (SM-S936U1) at full source resolution: direct plain-encoder factory (`c2.qti.hevc.encoder`, bypassing DefaultEncoderFactory which picks the size-capped `.hdr` variant or refuses the plain encoder), shader OETF (SDR white = 1000 nits), BT.2020/PQ/HLG tagging confirmed via MediaExtractor + ffprobe; pixel values match the SDR grade's PQ encoding
 
 ## Research notes
 

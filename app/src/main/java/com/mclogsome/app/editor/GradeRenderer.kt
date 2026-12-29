@@ -1427,9 +1427,9 @@ class GradeRenderer(
                     // (1.0) maps to 1000 nits in both flavours.
                     vec3 lin = pow(hdrColor, vec3(2.2));
                     lin = vec3(
-                        lin.r * 0.6274 + lin.g * 0.0691 + lin.b * 0.0164,
-                        lin.r * 0.3293 + lin.g * 0.9195 + lin.b * 0.0880,
-                        lin.r * 0.0433 + lin.g * 0.0114 + lin.b * 0.9455
+                        lin.r * 0.6274 + lin.g * 0.3293 + lin.b * 0.0433,
+                        lin.r * 0.0691 + lin.g * 0.9195 + lin.b * 0.0114,
+                        lin.r * 0.0164 + lin.g * 0.0880 + lin.b * 0.9455
                     );
                     lin = clamp(lin, 0.0, 1.0);
                     if (uOutputOetf < 1.5) {
