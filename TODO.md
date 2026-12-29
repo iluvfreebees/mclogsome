@@ -26,6 +26,19 @@
 - [x] Drag handle above tabs (drag down collapse / up expand, follows finger 1:1)
 - [x] Hold video 0.5s for original frame with haptic, no label
 
+## Copied from the UNMCRAWSOME screen recording (1:1)
+
+- [x] Proxy cache: background transcode on editor open (H.264, max 1280px) with "Building proxy cache N%" overlay, cached per video
+- [x] Output pills in the editor (BT.709 SDR / BT.709 / BT.2100 HLG / BT.2100 PQ), saved per video
+- [x] Compare button in the editor top bar (tap); hold-video peek at the original frame retained
+- [x] Triple-tap video cycles the letterbox background (black / white / grey)
+- [x] Separate Technical LUT repository in Settings + Technical LUT tab; applied before the creative LUT, own intensity, saved per video
+- [x] Settings depth: Storage (proxy cache size + clear), shader-cache toggle, Diagnostics (internal log, share/clear)
+- [x] Home entry cards: Timeline / LOG Gallery / Export Jobs (Timeline & Export Jobs show a roadmap dialog until those engines land)
+- [ ] Proxy actually drives timeline scrubbing (lands with the timeline milestone)
+- [ ] Output pills drive the export transform (lands with the export render engine)
+- Not copied (intentional): MCRAW/RAW modes and DCP repository — McLogsome is LOG-only
+
 ## Recently done
 
 - [x] Negative ranges: Clarity, Texture, Dehaze, Sharpness, Vignette (-100..100)

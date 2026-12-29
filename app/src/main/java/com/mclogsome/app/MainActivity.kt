@@ -15,6 +15,7 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import android.util.Size
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -59,6 +60,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items as lazyRowItems
@@ -83,11 +85,13 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
@@ -103,6 +107,7 @@ import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
@@ -135,13 +140,27 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
+import androidx.media3.effect.ScaleAndRotateTransformation
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.transformer.Composition
+import androidx.media3.transformer.EditedMediaItem
+import androidx.media3.transformer.Effects
+import androidx.media3.transformer.ExportException
+import androidx.media3.transformer.ExportResult
+import androidx.media3.transformer.ProgressHolder
+import androidx.media3.transformer.Transformer
+import kotlin.coroutines.resume
 import com.mclogsome.app.editor.ColorGradeState
 import com.mclogsome.app.editor.ColorWheel
 import com.mclogsome.app.editor.CropState
 import com.mclogsome.app.editor.GradeRenderer
+
+import android.media.MediaFormat
+
+import java.io.File
 import com.mclogsome.app.editor.HslAdjustments
 import com.mclogsome.app.editor.GradeState
 import com.mclogsome.app.editor.LutData
@@ -154,6 +173,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.conflate
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -208,6 +229,25 @@ private fun McLogsomeTheme(
     )
 }
 
+/** Tiny in-memory diagnostics log, shareable from Settings. */
+private object AppLog {
+    private val lines = ArrayDeque<String>()
+
+    @Synchronized
+    fun add(message: String) {
+        lines.addLast("${java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())}  $message")
+        while (lines.size > 200) lines.removeFirst()
+    }
+
+    @Synchronized
+    fun snapshot(): List<String> = lines.toList()
+
+    @Synchronized
+    fun clear() {
+        lines.clear()
+    }
+}
+
 private fun appPrefs(context: Context): SharedPreferences =
     context.getSharedPreferences("mclogsome_prefs", Context.MODE_PRIVATE)
 
@@ -224,6 +264,23 @@ private fun saveLutFolders(context: Context, folders: List<Uri>) {
         .apply()
 }
 
+private fun loadTechLutFolders(context: Context): List<Uri> =
+    appPrefs(context).getStringSet("tech_lut_folders", emptySet()).orEmpty()
+        .mapNotNull { runCatching { Uri.parse(it) }.getOrNull() }
+
+private fun saveTechLutFolders(context: Context, folders: List<Uri>) {
+    appPrefs(context).edit()
+        .putStringSet("tech_lut_folders", folders.map { it.toString() }.toSet())
+        .apply()
+}
+
+private fun shaderCacheEnabled(context: Context): Boolean =
+    appPrefs(context).getBoolean("shader_cache", true)
+
+private fun setShaderCacheEnabled(context: Context, enabled: Boolean) {
+    appPrefs(context).edit().putBoolean("shader_cache", enabled).apply()
+}
+
 private fun loadFavorites(context: Context): Set<String> =
     appPrefs(context).getStringSet("lut_favorites", emptySet()).orEmpty()
 
@@ -238,7 +295,11 @@ private data class EditSession(
     val lutName: String?,
     val crop: CropState = CropState(),
     val hsl: HslAdjustments = HslAdjustments(),
-    val colorGrade: ColorGradeState = ColorGradeState()
+    val colorGrade: ColorGradeState = ColorGradeState(),
+    val techLutUri: String? = null,
+    val techLutName: String? = null,
+    val techIntensity: Float = 100f,
+    val output: String = "BT.709 SDR"
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -349,7 +410,11 @@ private fun loadSession(context: Context, videoUri: String): EditSession? {
             lutName = o.optString("lutName").ifEmpty { null },
             crop = crop,
             hsl = hsl,
-            colorGrade = colorGrade
+            colorGrade = colorGrade,
+            techLutUri = o.optString("techLutUri").ifEmpty { null },
+            techLutName = o.optString("techLutName").ifEmpty { null },
+            techIntensity = o.optDouble("techIntensity", 100.0).toFloat(),
+            output = o.optString("output").ifEmpty { "BT.709 SDR" }
         )
     } catch (e: Exception) {
         null
@@ -365,7 +430,11 @@ private fun saveSession(
     hsl: HslAdjustments,
     colorGrade: ColorGradeState,
     lutUri: Uri?,
-    lutName: String?
+    lutName: String?,
+    techLutUri: Uri? = null,
+    techLutName: String? = null,
+    techIntensity: Float = 100f,
+    output: String = "BT.709 SDR"
 ) {
     val o = JSONObject()
     o.put("exposure", grade.exposure.toDouble())
@@ -430,6 +499,10 @@ private fun saveSession(
     o.put("hslLum", JSONArray(hsl.luminance.map { it.toDouble() }))
     o.put("lutUri", lutUri?.toString() ?: "")
     o.put("lutName", lutName ?: "")
+    o.put("techLutUri", techLutUri?.toString() ?: "")
+    o.put("techLutName", techLutName ?: "")
+    o.put("techIntensity", techIntensity.toDouble())
+    o.put("output", output)
     sessionPrefs(context).edit()
         .putString(sessionKey(videoUri), o.toString())
         .apply()
@@ -511,6 +584,123 @@ private fun loadFrameBitmap(context: Context, uri: Uri): Bitmap? {
         null
     } finally {
         retriever.release()
+    }
+}
+
+private fun proxyDir(context: Context): File =
+    File(context.cacheDir, "proxies").apply { mkdirs() }
+
+private fun cacheDirUsage(dir: File): Pair<Long, Int> {
+    val files = dir.listFiles()?.filter { it.isFile } ?: return 0L to 0
+    return files.sumOf { it.length() } to files.size
+}
+
+private fun formatCacheSize(bytes: Long): String {
+    if (bytes < 1024) return "$bytes B"
+    if (bytes < 1024 * 1024) return "%.1f KB".format(bytes / 1024.0)
+    return "%.1f MB".format(bytes / (1024.0 * 1024.0))
+}
+
+private fun clearCacheDir(dir: File): Int =
+    dir.listFiles()?.count { it.isFile && it.delete() } ?: 0
+
+private fun proxyFileFor(context: Context, videoUri: Uri): File {
+    val dir = proxyDir(context)
+    val name = Integer.toHexString(videoUri.toString().hashCode()) + ".mp4"
+    return File(dir, name)
+}
+
+/**
+ * Proxy transcode (max 1280px long edge, H.264) via Media3 Transformer,
+ * which applies source rotation itself. Suspends until done; cancelling
+ * cancels the export. The preview keeps playing the full-res source.
+ */
+private suspend fun generateProxy(
+    context: Context,
+    uri: Uri,
+    output: File,
+    onProgress: (Int) -> Unit
+): Boolean {
+    output.parentFile?.mkdirs()
+    if (output.exists()) output.delete()
+
+    var srcW = 0
+    var srcH = 0
+    var rot = 0
+    withContext(Dispatchers.IO) {
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(context, uri)
+            srcW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            srcH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+            rot = loadRotation(context, uri)
+        } catch (e: Exception) {
+            // Fall through with unknown size: export at source size.
+        } finally {
+            retriever.release()
+        }
+    }
+    val swapped = rot == 90 || rot == 270
+    val dispW = if (swapped) srcH else srcW
+    val dispH = if (swapped) srcW else srcH
+    val longEdge = maxOf(dispW, dispH)
+    val scale = if (longEdge > 1280 && longEdge > 0) 1280f / longEdge else 1f
+
+    val mediaItem = MediaItem.Builder().setUri(uri).build()
+    val itemBuilder = EditedMediaItem.Builder(mediaItem)
+    if (scale < 1f) {
+        val effect = ScaleAndRotateTransformation.Builder()
+            .setScale(scale, scale)
+            .build()
+        itemBuilder.setEffects(Effects(emptyList(), listOf(effect)))
+    }
+    val item = itemBuilder.build()
+
+    return suspendCancellableCoroutine { cont ->
+        val handler = android.os.Handler(android.os.Looper.getMainLooper())
+        val transformer = Transformer.Builder(context)
+            .setVideoMimeType(MimeTypes.VIDEO_H264)
+            .addListener(object : Transformer.Listener {
+                override fun onCompleted(composition: Composition, result: ExportResult) {
+                    if (cont.isActive) cont.resume(true)
+                }
+
+                override fun onError(
+                    composition: Composition,
+                    result: ExportResult,
+                    exception: ExportException
+                ) {
+                    Log.e("McLogsome", "proxy generation failed", exception)
+                    AppLog.add("proxy failed: ${exception.errorCodeName}: ${exception.message}")
+                    if (cont.isActive) cont.resume(false)
+                }
+            })
+            .build()
+        val holder = ProgressHolder()
+        val poller = object : Runnable {
+            override fun run() {
+                if (!cont.isActive) return
+                try {
+                    transformer.getProgress(holder)
+                    onProgress(holder.progress.toInt().coerceIn(0, 100))
+                } catch (e: Exception) {
+                    // Progress is best-effort only.
+                }
+                handler.postDelayed(this, 300)
+            }
+        }
+        cont.invokeOnCancellation {
+            handler.removeCallbacks(poller)
+            try {
+                transformer.cancel()
+            } catch (e: Exception) {
+                // Already finished.
+            }
+        }
+        handler.post(poller)
+        transformer.start(item, output.absolutePath)
     }
 }
 
@@ -637,6 +827,90 @@ private fun videoPermission(): String =
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
+private fun HomeEntryCards(
+    videoCount: Int,
+    onTimeline: () -> Unit,
+    onExportJobs: () -> Unit
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        HomeEntryCard(
+            icon = R.drawable.ic_home_timeline,
+            title = "Timeline",
+            subtitle = "Multi-clip editor",
+            onClick = onTimeline
+        )
+        HomeEntryCard(
+            icon = R.drawable.ic_home_gallery,
+            title = "LOG Gallery",
+            subtitle = "$videoCount videos on this phone",
+            onClick = null
+        )
+        HomeEntryCard(
+            icon = R.drawable.ic_home_jobs,
+            title = "Export Jobs",
+            subtitle = "Queue & history",
+            onClick = onExportJobs
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun HomeEntryCard(
+    icon: Int,
+    title: String,
+    subtitle: String,
+    onClick: (() -> Unit)?
+) {
+    Surface(
+        onClick = onClick ?: {},
+        color = MaterialTheme.colorScheme.surface,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.size(28.dp)
+            )
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 14.dp)
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
+            }
+            if (onClick != null) {
+                Text(
+                    text = "›",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
 private fun LibraryScreen(
     granted: Boolean,
     deniedOnce: Boolean,
@@ -647,6 +921,26 @@ private fun LibraryScreen(
     onOpenSettings: () -> Unit,
     onOpen: (EditorTarget) -> Unit
 ) {
+    var homeInfo by remember { mutableStateOf<String?>(null) }
+    val info = homeInfo
+    if (info != null) {
+        AlertDialog(
+            onDismissRequest = { homeInfo = null },
+            title = { Text(info) },
+            text = {
+                Text(
+                    if (info == "Timeline") {
+                        "Multi-clip editing (trim, split, stitch, text, speed, music) is on the roadmap. For now, tap a video below to grade a single clip."
+                    } else {
+                        "The export render engine is on the roadmap. The Export sheet in the editor already has codec, quality and resolution choices ready to wire up."
+                    }
+                )
+            },
+            confirmButton = {
+                TextButton(onClick = { homeInfo = null }) { Text("OK") }
+            }
+        )
+    }
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
@@ -711,28 +1005,52 @@ private fun LibraryScreen(
                 }
             }
             loading -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(innerPadding),
-                    contentAlignment = Alignment.Center
-                ) {
-                    CircularProgressIndicator()
-                }
-            }
-            videos.isEmpty() -> {
-                Box(
+                Column(
                     modifier = Modifier
                         .fillMaxSize()
                         .padding(innerPadding)
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
+                        .padding(horizontal = 16.dp)
                 ) {
-                    Text(
-                        text = "No videos found on this phone yet. Record a clip, or import one with the + button.",
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    HomeEntryCards(
+                        videoCount = videos.size,
+                        onTimeline = { homeInfo = "Timeline" },
+                        onExportJobs = { homeInfo = "Export Jobs" }
                     )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CircularProgressIndicator()
+                    }
+                }
+            }
+            videos.isEmpty() -> {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(innerPadding)
+                        .padding(horizontal = 16.dp)
+                ) {
+                    HomeEntryCards(
+                        videoCount = videos.size,
+                        onTimeline = { homeInfo = "Timeline" },
+                        onExportJobs = { homeInfo = "Export Jobs" }
+                    )
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                            .padding(24.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = "No videos found on this phone yet. Record a clip, or import one with the + button.",
+                            style = MaterialTheme.typography.bodyLarge,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
             else -> {
@@ -745,6 +1063,13 @@ private fun LibraryScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
+                    item(span = { GridItemSpan(maxLineSpan) }, key = "home-cards") {
+                        HomeEntryCards(
+                            videoCount = videos.size,
+                            onTimeline = { homeInfo = "Timeline" },
+                            onExportJobs = { homeInfo = "Export Jobs" }
+                        )
+                    }
                     items(videos, key = { it.id }) { video ->
                         VideoCard(
                             video = video,
@@ -841,11 +1166,12 @@ private fun VideoCard(video: VideoItem, onOpen: () -> Unit) {
 }
 
 private val ToolTabs = listOf(
-    "LUTs", "Light", "Color", "HSL", "Curves", "Detail", "Effects", "Denoise", "Crop"
+    "Technical LUT", "LUT", "Light", "Color", "HSL", "Curves", "Detail", "Effects", "Denoise", "Crop"
 )
 
 private val ToolIcons: Map<String, Int> = mapOf(
-    "LUTs" to R.drawable.ic_tab_luts,
+    "Technical LUT" to R.drawable.ic_tab_tech,
+    "LUT" to R.drawable.ic_tab_luts,
     "Light" to R.drawable.ic_tab_light,
     "Color" to R.drawable.ic_tab_color,
     "HSL" to R.drawable.ic_tab_hsl,
@@ -1304,7 +1630,6 @@ private sealed interface LutView {
 
 @Composable
 private fun LutPanel(
-    gradeState: MutableState<GradeState>,
     lutData: LutData?,
     lutName: String?,
     lutError: String?,
@@ -1312,12 +1637,13 @@ private fun LutPanel(
     folders: List<Uri>,
     favorites: Set<String>,
     selectedLutUri: Uri?,
+    intensity: Float,
+    onIntensityChange: (Float) -> Unit,
     onToggleFavorite: (Uri) -> Unit,
     onRemove: () -> Unit,
     onApply: (Uri, String) -> Unit
 ) {
     val context = LocalContext.current
-    val grade = gradeState.value
     var view by remember(folders) { mutableStateOf<LutView>(LutView.Folders) }
     val frameBitmap by produceState<Bitmap?>(initialValue = null, videoUri) {
         value = withContext(Dispatchers.IO) { loadFrameBitmap(context, videoUri) }
@@ -1483,9 +1809,9 @@ private fun LutPanel(
         )
         SliderRow(
             label = "Intensity",
-            value = grade.lutIntensity,
+            value = intensity,
             valueRange = 0f..100f,
-            onValueChange = { gradeState.value = grade.copy(lutIntensity = it) }
+            onValueChange = onIntensityChange
         )
         TextButton(
             onClick = onRemove,
@@ -2420,6 +2746,24 @@ private fun EditorScreen(
     val colorGradeState = remember(target.uri) {
         mutableStateOf(initialSession?.colorGrade ?: ColorGradeState())
     }
+    var techLutUri by remember(target.uri) {
+        mutableStateOf<Uri?>(initialSession?.techLutUri?.let { Uri.parse(it) })
+    }
+    var techLutName by remember(target.uri) { mutableStateOf<String?>(initialSession?.techLutName) }
+    var techLutData by remember { mutableStateOf<LutData?>(null) }
+    var techLutError by remember { mutableStateOf<String?>(null) }
+    var techFolders by remember { mutableStateOf(loadTechLutFolders(context)) }
+    val techIntensityState = remember(target.uri) {
+        mutableStateOf(initialSession?.techIntensity ?: 100f)
+    }
+    var outputProfile by remember(target.uri) {
+        mutableStateOf(initialSession?.output ?: "BT.709 SDR")
+    }
+    var compareOn by remember { mutableStateOf(false) }
+    var backdropIndex by remember { mutableStateOf(0) }
+    var proxyProgress by remember { mutableStateOf<Int?>(null) }
+    var proxyStarted by remember(target.uri) { mutableStateOf(false) }
+    val backdropColors = listOf(Color.Black, Color.White, Color(0xFF2A2A2A))
     var lutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
     }
@@ -2450,7 +2794,7 @@ private fun EditorScreen(
                 openAutoplay = true
                 player.play()
             }
-        })
+        }).also { it.shaderCacheEnabled = shaderCacheEnabled(context) }
     }
     val glViewHolder = remember { arrayOfNulls<GLSurfaceView>(1) }
 
@@ -2503,18 +2847,28 @@ private fun EditorScreen(
     val initialCropSnapshot = cropState.value
     val initialHslSnapshot = hslState.value
     val initialColorGradeSnapshot = colorGradeState.value
+    val initialTechIntensitySnapshot = techIntensityState.value
+    val initialOutputSnapshot = outputProfile
     val initialLutUriString = initialSession?.lutUri
+    val initialTechLutUriString = initialSession?.techLutUri
     fun maybeSaveSession(g: GradeState, c: Map<String, List<Offset>>) {
         if (g != initialGradeSnapshot ||
             c != initialCurvesSnapshot ||
             cropState.value != initialCropSnapshot ||
             hslState.value != initialHslSnapshot ||
             colorGradeState.value != initialColorGradeSnapshot ||
-            lutUri?.toString() != initialLutUriString
+            techIntensityState.value != initialTechIntensitySnapshot ||
+            outputProfile != initialOutputSnapshot ||
+            lutUri?.toString() != initialLutUriString ||
+            techLutUri?.toString() != initialTechLutUriString
         ) {
             saveSession(
                 context, target.uri.toString(), g, c,
-                cropState.value, hslState.value, colorGradeState.value, lutUri, lutName
+                cropState.value, hslState.value, colorGradeState.value, lutUri, lutName,
+                techLutUri = techLutUri,
+                techLutName = techLutName,
+                techIntensity = techIntensityState.value,
+                output = outputProfile
             )
         }
     }
@@ -2657,9 +3011,60 @@ private fun EditorScreen(
     LaunchedEffect(videoWeight) {
         glViewHolder[0]?.requestRender()
     }
-    LaunchedEffect(showOriginal) {
-        renderer.bypassGrade = showOriginal
+    LaunchedEffect(showOriginal, compareOn) {
+        renderer.bypassGrade = showOriginal || compareOn
         glViewHolder[0]?.requestRender()
+    }
+    LaunchedEffect(techLutUri) {
+        val uri = techLutUri
+        if (uri == null) {
+            techLutData = null
+            techLutError = null
+        } else {
+            techLutName = withContext(Dispatchers.IO) { queryDisplayName(context, uri) }
+                ?: techLutName
+            val result = withContext(Dispatchers.IO) {
+                try {
+                    context.contentResolver.openInputStream(uri)?.use { parseCubeLutDetailed(it) }
+                } catch (e: Exception) {
+                    null to "Could not open that file (${e.message ?: "unknown error"})."
+                }
+            }
+            if (result?.first == null) {
+                techLutData = null
+                techLutError = result?.second
+            } else {
+                techLutData = result.first
+                techLutError = null
+            }
+        }
+    }
+    LaunchedEffect(techLutData) {
+        renderer.setTechLut(techLutData)
+        glViewHolder[0]?.requestRender()
+    }
+    LaunchedEffect(renderer) {
+        snapshotFlow { techIntensityState.value }
+            .conflate()
+            .collect { v ->
+                renderer.techIntensity = v / 100f
+                maybeSaveSession(gradeState.value, curvesState.value)
+                glViewHolder[0]?.requestRender()
+            }
+    }
+    LaunchedEffect(target.uri) {
+        if (proxyStarted) return@LaunchedEffect
+        val file = proxyFileFor(context, target.uri)
+        if (file.exists()) {
+            proxyStarted = true
+            return@LaunchedEffect
+        }
+        proxyStarted = true
+        proxyProgress = 0
+        val ok = generateProxy(context, target.uri, file) { p -> proxyProgress = p }
+        if (!ok) file.delete()
+        AppLog.add("proxy cache ${if (ok) "built" else "failed"} for ${target.name}")
+        proxyProgress = null
     }
 
     if (showExport) {
@@ -2791,6 +3196,17 @@ private fun EditorScreen(
                     }
                 },
                 actions = {
+                    IconButton(onClick = { compareOn = !compareOn }) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_compare),
+                            contentDescription = "Compare original",
+                            tint = if (compareOn) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            }
+                        )
+                    }
                     TextButton(onClick = { showExport = true }) {
                         Text("Export")
                     }
@@ -2804,10 +3220,34 @@ private fun EditorScreen(
                 .padding(innerPadding)
                 .padding(horizontal = 16.dp, vertical = 12.dp)
         ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf("BT.709 SDR", "BT.709", "BT.2100 HLG", "BT.2100 PQ").forEach { out ->
+                    AssistChip(
+                        onClick = { outputProfile = out },
+                        label = { Text(out) },
+                        colors = if (out == outputProfile) {
+                            AssistChipDefaults.assistChipColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                labelColor = MaterialTheme.colorScheme.onPrimary
+                            )
+                        } else {
+                            AssistChipDefaults.assistChipColors()
+                        }
+                    )
+                }
+            }
+
             BoxWithConstraints(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .weight(videoWeight),
+                    .weight(videoWeight)
+                    .background(backdropColors[backdropIndex]),
                 contentAlignment = Alignment.Center
             ) {
                     val videoWidth = minOf(maxWidth, maxHeight * ratio)
@@ -2817,24 +3257,62 @@ private fun EditorScreen(
                             .size(videoWidth, videoHeight)
                             .background(Color.Black)
                             .pointerInput(Unit) {
-                                detectTapGestures(
-                                    onPress = {
-                                        // Hold for a full second before the
-                                        // original frame shows (with a haptic
-                                        // thock); quick taps do nothing.
+                                // Hold 0.5s on the video to peek the original
+                                // (haptic thock on switch); triple-tap cycles
+                                // the letterbox background colour.
+                                var tapCount = 0
+                                var lastTapEndMs = 0L
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val down = awaitPointerEvent(PointerEventPass.Main)
+                                            .changes.firstOrNull { it.changedToDown() } ?: continue
+                                        val now = down.uptimeMillis
+                                        if (now - lastTapEndMs > 450) tapCount = 0
+                                        tapCount++
+                                        if (tapCount >= 3) {
+                                            tapCount = 0
+                                            backdropIndex = (backdropIndex + 1) % backdropColors.size
+                                            hapticFeedback.performHapticFeedback(
+                                                HapticFeedbackType.TextHandleMove
+                                            )
+                                            down.consume()
+                                            while (true) {
+                                                val e = awaitPointerEvent(PointerEventPass.Main)
+                                                val c = e.changes.firstOrNull { it.id == down.id }
+                                                if (c == null || !c.pressed) break
+                                                c.consume()
+                                            }
+                                            continue
+                                        }
+                                        var releasedAt = down.uptimeMillis
                                         val releasedEarly = withTimeoutOrNull(500) {
-                                            tryAwaitRelease()
+                                            while (true) {
+                                                val e = awaitPointerEvent(PointerEventPass.Main)
+                                                val c = e.changes.firstOrNull { it.id == down.id }
+                                                if (c == null || !c.pressed) {
+                                                    releasedAt = c?.uptimeMillis ?: down.uptimeMillis
+                                                    return@withTimeoutOrNull true
+                                                }
+                                            }
                                         }
                                         if (releasedEarly == null) {
                                             hapticFeedback.performHapticFeedback(
                                                 HapticFeedbackType.LongPress
                                             )
                                             showOriginal = true
-                                            tryAwaitRelease()
+                                            while (true) {
+                                                val e = awaitPointerEvent(PointerEventPass.Main)
+                                                val c = e.changes.firstOrNull { it.id == down.id }
+                                                if (c == null || !c.pressed) {
+                                                    releasedAt = c?.uptimeMillis ?: releasedAt
+                                                    break
+                                                }
+                                            }
                                             showOriginal = false
                                         }
+                                        lastTapEndMs = releasedAt
                                     }
-                                )
+                                }
                             }
                             .pointerInput(Unit) {
                                 detectTransformGestures { centroid, pan, zoom, _ ->
@@ -2872,6 +3350,29 @@ private fun EditorScreen(
                             },
                             modifier = Modifier.fillMaxSize()
                         )
+                        val progress = proxyProgress
+                        if (progress != null) {
+                            Column(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(12.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.55f))
+                                    .padding(horizontal = 10.dp, vertical = 8.dp)
+                            ) {
+                                Text(
+                                    text = "Building proxy cache $progress%",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                                LinearProgressIndicator(
+                                    progress = { progress / 100f },
+                                    modifier = Modifier
+                                        .width(150.dp)
+                                        .padding(top = 6.dp)
+                                )
+                            }
+                        }
 
                     }
             }
@@ -3014,15 +3515,24 @@ private fun EditorScreen(
                         CurvesPanel(curvesState) { curveDragging = it }
                     } else if (selectedTab == "HSL") {
                         HslPanel(hslState, colorGradeState)
-                    } else if (selectedTab == "LUTs") {
+                    } else if (selectedTab == "LUT" || selectedTab == "Technical LUT") {
+                        val isTech = selectedTab == "Technical LUT"
                         LutPanel(
-                            gradeState = gradeState,
-                            lutData = lutData,
-                            lutName = lutName,
-                            lutError = lutError,
+                            lutData = if (isTech) techLutData else lutData,
+                            lutName = if (isTech) techLutName else lutName,
+                            lutError = if (isTech) techLutError else lutError,
                             videoUri = target.uri,
-                            folders = lutFolders,
+                            folders = if (isTech) techFolders else lutFolders,
                             favorites = favorites,
+                            selectedLutUri = if (isTech) techLutUri else lutUri,
+                            intensity = if (isTech) techIntensityState.value else gradeState.value.lutIntensity,
+                            onIntensityChange = { v ->
+                                if (isTech) {
+                                    techIntensityState.value = v
+                                } else {
+                                    gradeState.value = gradeState.value.copy(lutIntensity = v)
+                                }
+                            },
                             onToggleFavorite = { uri ->
                                 val newFavorites = if (uri.toString() in favorites) {
                                     favorites - uri.toString()
@@ -3032,11 +3542,17 @@ private fun EditorScreen(
                                 favorites = newFavorites
                                 saveFavorites(context, newFavorites)
                             },
-                            selectedLutUri = lutUri,
-                            onRemove = { lutUri = null },
+                            onRemove = {
+                                if (isTech) techLutUri = null else lutUri = null
+                            },
                             onApply = { uri, name ->
-                                lutUri = uri
-                                lutName = name
+                                if (isTech) {
+                                    techLutUri = uri
+                                    techLutName = name
+                                } else {
+                                    lutUri = uri
+                                    lutName = name
+                                }
                             }
                         )
                     } else {
@@ -3082,6 +3598,11 @@ private fun EditorScreen(
 private fun SettingsScreen(onBack: () -> Unit) {
     val context = LocalContext.current
     var folders by remember { mutableStateOf(loadLutFolders(context)) }
+    var techFolders by remember { mutableStateOf(loadTechLutFolders(context)) }
+    var shaderCacheOn by remember { mutableStateOf(shaderCacheEnabled(context)) }
+    var proxyUsage by remember { mutableStateOf(cacheDirUsage(proxyDir(context))) }
+    var logCount by remember { mutableStateOf(AppLog.snapshot().size) }
+    val scope = rememberCoroutineScope()
     val accent = accentColorState.value
     val background = backgroundColorState.value
 
@@ -3100,6 +3621,25 @@ private fun SettingsScreen(onBack: () -> Unit) {
             if (uri !in folders) {
                 folders = folders + uri
                 saveLutFolders(context, folders)
+            }
+        }
+    }
+
+    val techTreeLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            if (uri !in techFolders) {
+                techFolders = techFolders + uri
+                saveTechLutFolders(context, techFolders)
             }
         }
     }
@@ -3217,13 +3757,13 @@ private fun SettingsScreen(onBack: () -> Unit) {
             }
 
             Text(
-                text = "LUT folders",
+                text = "LUT repository (creative)",
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.padding(top = 32.dp)
             )
             Text(
-                text = "Folders you add here appear in the editor's LUTs tab, grouped by folder with live previews. Tap the heart on any LUT to favourite it.",
+                text = "Folders you add here appear in the editor's LUT tab, grouped by folder with live previews. Tap the heart on any LUT to favourite it. Creative LUTs are applied after the technical LUT.",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(top = 8.dp)
@@ -3261,11 +3801,221 @@ private fun SettingsScreen(onBack: () -> Unit) {
                     }
                 }
             }
-            Button(
-                onClick = { treeLauncher.launch(null) },
-                modifier = Modifier.padding(top = 16.dp)
+            Row(
+                modifier = Modifier.padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("Add LUT folder")
+                Button(onClick = { treeLauncher.launch(null) }) {
+                    Text("Add LUT folder")
+                }
+                if (folders.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            folders = emptyList()
+                            saveLutFolders(context, folders)
+                        }
+                    ) {
+                        Text("Clear all")
+                    }
+                }
+            }
+
+            Text(
+                text = "Technical LUT repository",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Text(
+                text = "Conversion LUTs (Log to Rec.709, LogC, etc.) live here instead. In the editor they are applied BEFORE the creative LUT, with their own intensity slider, and the choice is saved per video.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 8.dp)
+            )
+            if (techFolders.isEmpty()) {
+                Text(
+                    text = "No technical LUT folders added yet.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 12.dp)
+                )
+            } else {
+                techFolders.forEach { folder ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = treeDisplayName(folder),
+                            style = MaterialTheme.typography.bodyLarge,
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        TextButton(
+                            onClick = {
+                                techFolders = techFolders - folder
+                                saveTechLutFolders(context, techFolders)
+                            }
+                        ) {
+                            Text("Remove")
+                        }
+                    }
+                }
+            }
+            Row(
+                modifier = Modifier.padding(top = 16.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(onClick = { techTreeLauncher.launch(null) }) {
+                    Text("Add technical LUT folder")
+                }
+                if (techFolders.isNotEmpty()) {
+                    TextButton(
+                        onClick = {
+                            techFolders = emptyList()
+                            saveTechLutFolders(context, techFolders)
+                        }
+                    ) {
+                        Text("Clear all")
+                    }
+                }
+            }
+
+            Text(
+                text = "Storage",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Proxy cache",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = "${formatCacheSize(proxyUsage.first)} • ${proxyUsage.second} files. Opening a video builds a small proxy once; clearing it only forces a rebuild next time.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            val dir = proxyDir(context)
+                            val removed = withContext(Dispatchers.IO) { clearCacheDir(dir) }
+                            proxyUsage = cacheDirUsage(dir)
+                            AppLog.add("proxy cache cleared ($removed files)")
+                            logCount = AppLog.snapshot().size
+                        }
+                    }
+                ) {
+                    Text("Clear")
+                }
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 16.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Shader cache",
+                        style = MaterialTheme.typography.bodyLarge
+                    )
+                    Text(
+                        text = "Delete the previous grading program before recompiling on surface changes. Leave on unless the preview looks stuck.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 4.dp)
+                    )
+                }
+                Switch(
+                    checked = shaderCacheOn,
+                    onCheckedChange = { v ->
+                        shaderCacheOn = v
+                        setShaderCacheEnabled(context, v)
+                        AppLog.add("shader cache ${if (v) "on" else "off"}")
+                        logCount = AppLog.snapshot().size
+                    }
+                )
+            }
+
+            Text(
+                text = "Diagnostics",
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Text(
+                text = "Internal log: $logCount ${if (logCount == 1) "entry" else "entries"}",
+                style = MaterialTheme.typography.bodyLarge,
+                modifier = Modifier.padding(top = 12.dp)
+            )
+            Text(
+                text = "Captured this session: proxy builds, cache clears, shader toggle. Nothing is sent anywhere unless you share it yourself.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(top = 4.dp)
+            )
+            Row(
+                modifier = Modifier.padding(top = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Button(
+                    onClick = {
+                        val version = try {
+                            context.packageManager
+                                .getPackageInfo(context.packageName, 0).versionName
+                        } catch (e: Exception) {
+                            "0.1.0"
+                        }
+                        val logText = AppLog.snapshot().joinToString("\n")
+                            .ifEmpty { "(log empty - open a video to build a proxy first)" }
+                        val text = """
+                            McLogsome diagnostics
+                            Version: $version
+                            Device: ${Build.MODEL}
+                            Android: ${Build.VERSION.RELEASE} (API ${Build.VERSION.SDK_INT})
+                            Creative LUT folders: ${folders.size}
+                            Technical LUT folders: ${techFolders.size}
+                            Proxy cache: ${formatCacheSize(proxyUsage.first)} (${proxyUsage.second} files)
+                            Shader cache: ${if (shaderCacheOn) "on" else "off"}
+
+                            --- internal log ---
+                            $logText
+                        """.trimIndent()
+                        val send = Intent(Intent.ACTION_SEND).apply {
+                            type = "text/plain"
+                            putExtra(Intent.EXTRA_SUBJECT, "McLogsome diagnostics")
+                            putExtra(Intent.EXTRA_TEXT, text)
+                        }
+                        context.startActivity(Intent.createChooser(send, "Share diagnostics"))
+                    }
+                ) {
+                    Text("Share diagnostics")
+                }
+                TextButton(
+                    onClick = {
+                        AppLog.clear()
+                        logCount = 0
+                    }
+                ) {
+                    Text("Clear log")
+                }
             }
 
             Text(

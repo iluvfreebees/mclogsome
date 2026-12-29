@@ -64,6 +64,23 @@ class GradeRenderer(
     @Volatile
     var bypassGrade: Boolean = false
 
+    /** Technical (conversion) LUT applied before the creative LUT. */
+    @Volatile
+    var techLutData: LutData? = null
+
+    @Volatile
+    private var techLutDirty: Boolean = false
+
+    @Volatile
+    var techIntensity: Float = 1f
+
+    /**
+     * When false, the previous program is deleted before recompiling on
+     * surface recreation instead of being left for the driver to cache.
+     */
+    @Volatile
+    var shaderCacheEnabled: Boolean = true
+
     /** Color-grading wheel tints (RGB, premultiplied by saturation 0..1). */
     @Volatile
     var tintShadow = FloatArray(3)
@@ -115,7 +132,9 @@ class GradeRenderer(
     private val videoTextureId = IntArray(1)
     private val lutTextureId = IntArray(1)
     private val curveTextureId = IntArray(1)
+    private val techLutTextureId = IntArray(1)
     private var hasLut: Boolean = false
+    private var hasTechLut: Boolean = false
     private val transformMatrix = FloatArray(16)
 
     fun setCurves(bytes: ByteArray) {
@@ -126,6 +145,11 @@ class GradeRenderer(
     fun setLut(data: LutData?) {
         lutData = data
         lutDirty = true
+    }
+
+    fun setTechLut(data: LutData?) {
+        techLutData = data
+        techLutDirty = true
     }
 
     fun release() {
@@ -147,6 +171,10 @@ class GradeRenderer(
         // Release any previous producer surface before creating a new one,
         // so the decoder never targets a stale generation.
         release()
+        if (!shaderCacheEnabled && program != 0) {
+            GLES20.glDeleteProgram(program)
+            program = 0
+        }
         program = buildProgram(VERTEX_SHADER, FRAGMENT_SHADER)
         if (program == 0) {
             Log.e(TAG, "Shader program failed to build; preview will stay black")
@@ -179,11 +207,12 @@ class GradeRenderer(
         GLES20.glEnableVertexAttribArray(0)
         GLES20.glVertexAttribPointer(0, 2, GLES20.GL_FLOAT, false, 0, 0)
 
-        val textureIds = IntArray(3)
-        GLES20.glGenTextures(3, textureIds, 0)
+        val textureIds = IntArray(4)
+        GLES20.glGenTextures(4, textureIds, 0)
         videoTextureId[0] = textureIds[0]
         lutTextureId[0] = textureIds[1]
         curveTextureId[0] = textureIds[2]
+        techLutTextureId[0] = textureIds[3]
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, videoTextureId[0])
         GLES20.glTexParameteri(
             GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
@@ -240,8 +269,12 @@ class GradeRenderer(
             curveDirty = false
         }
         if (lutDirty) {
-            uploadLutTexture()
+            hasLut = uploadLutTexture(lutTextureId[0], lutData)
             lutDirty = false
+        }
+        if (techLutDirty) {
+            hasTechLut = uploadLutTexture(techLutTextureId[0], techLutData)
+            techLutDirty = false
         }
 
         if (framePending) {
@@ -330,6 +363,8 @@ class GradeRenderer(
         uniformArray1f("uHslSat", hslSat)
         uniformArray1f("uHslLum", hslLum)
         uniform1f("uLutIntensity", u.lutIntensity)
+        uniform1f("uHasTech", if (hasTechLut) 1f else 0f)
+        uniform1f("uTechIntensity", techIntensity)
         uniform1f("uHasLut", if (hasLut) 1f else 0f)
 
         GLES20.glActiveTexture(GLES20.GL_TEXTURE1)
@@ -339,6 +374,10 @@ class GradeRenderer(
         GLES20.glActiveTexture(GLES20.GL_TEXTURE2)
         GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, curveTextureId[0])
         uniform1i("uCurve", 2)
+
+        GLES20.glActiveTexture(GLES20.GL_TEXTURE3)
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, techLutTextureId[0])
+        uniform1i("uTechLut", 3)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
         GLES30.glBindVertexArray(0)
@@ -381,11 +420,9 @@ class GradeRenderer(
         )
     }
 
-    private fun uploadLutTexture() {
-        val data = lutData
+    private fun uploadLutTexture(texId: Int, data: LutData?): Boolean {
         if (data == null) {
-            hasLut = false
-            return
+            return false
         }
         val bytes = ByteArray(data.rgb.size / 3 * 4)
         for (i in data.rgb.indices step 3) {
@@ -395,7 +432,7 @@ class GradeRenderer(
             bytes[o + 2] = (data.rgb[i + 2].coerceIn(0f, 1f) * 255f + 0.5f).toInt().toByte()
             bytes[o + 3] = 255.toByte()
         }
-        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, lutTextureId[0])
+        GLES20.glBindTexture(GLES30.GL_TEXTURE_3D, texId)
         GLES20.glTexParameteri(
             GLES30.GL_TEXTURE_3D,
             GLES20.GL_TEXTURE_MIN_FILTER,
@@ -434,7 +471,7 @@ class GradeRenderer(
             GLES20.GL_UNSIGNED_BYTE,
             buffer
         )
-        hasLut = true
+        return true
     }
 
     private fun uniform3f(name: String, values: FloatArray) {
@@ -550,6 +587,9 @@ class GradeRenderer(
             uniform float uImgAspect;
             uniform float uBoxAspect;
             uniform float uLutIntensity;
+            uniform sampler3D uTechLut;
+            uniform float uHasTech;
+            uniform float uTechIntensity;
             uniform float uHasLut;
 
             in vec2 vUv;
@@ -717,6 +757,12 @@ class GradeRenderer(
                 color.r *= 1.0 + uTemperature * 0.0018;
                 color.b *= 1.0 - uTemperature * 0.0018;
                 color.g *= 1.0 + uTint * 0.0012;
+
+                // Technical conversion LUT first, then the creative LUT.
+                if (uHasTech > 0.5) {
+                    vec3 techColor = texture(uTechLut, clamp(color, 0.0, 1.0)).rgb;
+                    color = mix(color, techColor, clamp(uTechIntensity, 0.0, 1.0));
+                }
 
                 // 3D LUT (conversion / creative), applied after exposure/WB.
                 if (uHasLut > 0.5) {
