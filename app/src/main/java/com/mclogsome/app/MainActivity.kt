@@ -3280,6 +3280,7 @@ private fun EditorScreen(
     var backdropIndex by remember { mutableStateOf(0) }
     var proxyProgress by remember { mutableStateOf<Int?>(null) }
     var proxyStarted by remember(target.uri) { mutableStateOf(false) }
+    var proxyReady by remember(target.uri) { mutableStateOf(false) }
     val backdropColors = listOf(Color.Black, Color.White, Color(0xFF2A2A2A))
     var lutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
@@ -3313,6 +3314,10 @@ private fun EditorScreen(
     // Playback position state lives inside PlaybackControls.
 
     var openAutoplay by remember { mutableStateOf(false) }
+    val initialMediaUri = remember(target.uri) {
+        val proxy = proxyFileFor(context, target.uri)
+        if (proxy.exists()) Uri.fromFile(proxy) else target.uri
+    }
     val player = remember(target.uri, context) {
         ExoPlayer.Builder(context).build()
     }
@@ -3320,7 +3325,7 @@ private fun EditorScreen(
         GradeRenderer(onSurfaceReady = { surface ->
             player.setVideoSurface(surface)
             if (player.playbackState == Player.STATE_IDLE) {
-                player.setMediaItem(MediaItem.fromUri(target.uri))
+                player.setMediaItem(MediaItem.fromUri(initialMediaUri))
                 player.prepare()
                 openAutoplay = true
                 player.play()
@@ -3670,6 +3675,7 @@ private fun EditorScreen(
         val file = proxyFileFor(context, target.uri)
         if (file.exists()) {
             proxyStarted = true
+            proxyReady = true
             return@LaunchedEffect
         }
         proxyStarted = true
@@ -3678,6 +3684,27 @@ private fun EditorScreen(
         if (!ok) file.delete()
         AppLog.add("proxy cache ${if (ok) "built" else "failed"} for ${target.name}")
         proxyProgress = null
+        if (ok) proxyReady = true
+    }
+
+    // Once the proxy exists, preview from it (cheaper decode + shading);
+    // exports always render from the full-res source. Position and
+    // play state carry over the switch.
+    LaunchedEffect(proxyReady) {
+        if (!proxyReady) return@LaunchedEffect
+        val file = proxyFileFor(context, target.uri)
+        if (!file.exists()) return@LaunchedEffect
+        val proxyUri = Uri.fromFile(file)
+        val currentUri = player.currentMediaItem?.localConfiguration?.uri
+            ?: return@LaunchedEffect
+        if (currentUri != proxyUri) {
+            val pos = player.currentPosition
+            val wasPlaying = player.isPlaying
+            player.setMediaItem(MediaItem.fromUri(proxyUri))
+            player.prepare()
+            if (pos > 0) player.seekTo(pos)
+            if (wasPlaying) player.play()
+        }
     }
 
     Scaffold(
