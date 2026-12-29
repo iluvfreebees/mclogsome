@@ -4684,8 +4684,8 @@ private fun ExportPage(
                     )
                 } else {
                     Text(
-                        text = "≈ ${"%.1f".format(presetBitrate / 1_000_000f)} Mbps " +
-                            "from Quality / Codec / Resolution",
+                        text = "\u2248 ${"%.1f".format(presetBitrate / 1_000_000f)} Mbps " +
+                            "from your source clip (Original = its shot bitrate)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(top = 10.dp)

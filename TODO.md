@@ -67,6 +67,7 @@
 - [x] Timeline v1: clip list with add/remove/reorder, playlist preview, composition export baking each clip's saved grade/trim/speed/caption; queued like single exports
 - [x] Background music for timeline and single-clip exports: pick an audio file (Opus/MP3/FLAC…), loops underneath, volume 0–200%
 - [x] Timeline per-clip trim/speed UI (expand a clip) + split at midpoint; clip trim/speed captured from the editor session at add time and persisted per clip
+- [x] Bitrate "Source" copies the shot bitrate (probed via extractor/MediaStore size÷duration); Original = 100% of it, High/Medium/Low = 55/30/15%; Custom slider to 120Mbps
 - [x] Export render engine (H.264 / HEVC via Media3 Transformer + custom GL grade effect, queue + history); 10-bit HEVC still pending
 - [x] Adaptive denoise quality (lighter taps/strength while playing, full quality paused + export); preview also uses dynamic resolution while playing
 - [x] Release signing + GitHub release APKs (signed with CN=iluvfreebees; keystore lives outside the repo)

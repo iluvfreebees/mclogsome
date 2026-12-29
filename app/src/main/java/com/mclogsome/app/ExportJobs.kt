@@ -94,7 +94,8 @@ internal data class VideoProbe(
     val height: Int,
     val fps: Float,
     val durationMs: Long,
-    val rotation: Int
+    val rotation: Int,
+    val bitrate: Int = 0
 )
 
 internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
@@ -102,6 +103,7 @@ internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
     var h = 1080
     var fps = 24f
     var durationMs = 0L
+    var sourceBitrate = 0
     withContext(Dispatchers.IO) {
         try {
             val retriever = android.media.MediaMetadataRetriever()
@@ -136,6 +138,15 @@ internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
                             0L
                         )
                         if (durationUs > 0) durationMs = durationUs / 1000L
+                        try {
+                            sourceBitrate = format.getInteger(
+                                android.media.MediaFormat.KEY_BIT_RATE, 0
+                            )
+                        } catch (e: Exception) {
+                            sourceBitrate = format.getFloat(
+                                android.media.MediaFormat.KEY_BIT_RATE, 0f
+                            ).toInt()
+                        }
                         break
                     }
                 }
@@ -147,27 +158,37 @@ internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
                     android.media.MediaMetadataRetriever.METADATA_KEY_DURATION
                 )?.toLongOrNull() ?: 0L
             }
-            if (durationMs == 0L) {
-                // MediaStore usually knows the duration even when the
-                // retriever/extractor do not (needed for frame totals).
+            if (durationMs == 0L || sourceBitrate == 0) {
+                // MediaStore usually knows duration (and size, for the
+                // average bitrate) even when retriever/extractor do not.
                 try {
                     context.contentResolver.query(
                         uri,
-                        arrayOf(MediaStore.Video.Media.DURATION),
+                        arrayOf(
+                            MediaStore.Video.Media.DURATION,
+                            MediaStore.Video.Media.SIZE
+                        ),
                         null, null, null
                     )?.use { cursor ->
                         if (cursor.moveToFirst()) {
-                            durationMs = cursor.getLong(0)
+                            if (durationMs == 0L) {
+                                durationMs = cursor.getLong(0)
+                            }
+                            val sizeBytes = cursor.getLong(1)
+                            if (sourceBitrate == 0 && durationMs > 0 && sizeBytes > 0) {
+                                sourceBitrate =
+                                    (sizeBytes * 8 * 1000L / durationMs).toInt()
+                            }
                         }
                     }
                 } catch (e: Exception) {
-                    // Leave duration unknown.
+                    // Leave duration/bitrate unknown.
                 }
             }
             retriever.release()
             return@withContext VideoProbe(
                 w, h, fps.coerceIn(1f, 240f).let { if (it == 0f) 24f else it },
-                durationMs, loadRotation(context, uri)
+                durationMs, loadRotation(context, uri), sourceBitrate
             )
         } catch (e: Exception) {
             // Fall through to defaults below.
@@ -175,7 +196,7 @@ internal suspend fun probeVideo(context: Context, uri: Uri): VideoProbe {
     }
     return VideoProbe(
         w, h, if (fps == 0f) 24f else fps, durationMs,
-        loadRotation(context, uri)
+        loadRotation(context, uri), sourceBitrate
     )
 }
 
@@ -194,6 +215,21 @@ internal fun estimateBitrate(
         val s = cap / minOf(outW, outH)
         outW *= s
         outH *= s
+    }
+    // When the source bitrate is known, Original copies it directly
+    // and the lower qualities are fractions of it (scaled by any
+    // resolution cap). Falls back to a bits-per-pixel estimate.
+    if (probe.bitrate > 0) {
+        val factor = when (quality) {
+            "Original" -> 1f
+            "High" -> 0.55f
+            "Medium" -> 0.30f
+            else -> 0.15f
+        }
+        val areaScale = (outW * outH) /
+            (dispW.toFloat() * dispH.toFloat()).coerceAtLeast(1f)
+        return (probe.bitrate * factor * areaScale).toInt()
+            .coerceIn(500_000, 200_000_000)
     }
     val bitsPerPixel = when (quality) {
         "Original" -> 0.85f
