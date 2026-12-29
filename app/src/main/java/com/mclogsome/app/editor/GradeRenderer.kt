@@ -954,7 +954,7 @@ class GradeRenderer(
                 vec3 centerYcc = toYcbcr(center);
                 vec2 chromaSum = centerYcc.yz;
                 float wsum = 1.0;
-                float stepPx = uDenoiseRadius * 1.0;
+                float stepPx = uDenoiseRadius * 1.5;
                 for (int dx = -2; dx <= 2; dx++) {
                     for (int dy = -2; dy <= 2; dy++) {
                         if (dx == 0 && dy == 0) continue;
@@ -963,10 +963,11 @@ class GradeRenderer(
                         vec3 s = sampleVideo(centerUv + vec2(float(dx), float(dy)) * uTexel * stepPx);
                         vec3 sYcc = toYcbcr(s);
                         float lumaDiff = abs(sYcc.x - centerYcc.x);
-                        vec2 chromaDiff = sYcc.yz - centerYcc.yz;
                         float spatial = exp(-float(dx * dx + dy * dy) * 0.18);
-                        float w = spatial * exp(-lumaDiff * lumaDiff * 60.0) *
-                            exp(-dot(chromaDiff, chromaDiff) * 30.0);
+                        // Luma-edge stop only: weighting by chroma
+                        // difference would refuse to average exactly the
+                        // noisy pixels this pass exists to clean.
+                        float w = spatial * exp(-lumaDiff * lumaDiff * 45.0);
                         chromaSum += sYcc.yz * w;
                         wsum += w;
                     }
@@ -1151,7 +1152,7 @@ class GradeRenderer(
                         vec3 chromaClean = chromaBlur(color, baseUv);
                         color = mix(
                             color, chromaClean,
-                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.9
+                            clamp(uColorDenoise / 100.0, 0.0, 1.0) * 0.95
                         );
                     }
                     if (uBlurFx > 0.5) {
