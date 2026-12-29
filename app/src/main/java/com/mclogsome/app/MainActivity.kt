@@ -154,6 +154,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.Player
 import androidx.media3.common.VideoSize
@@ -320,7 +321,8 @@ internal data class EditSession(
     val techIntensity: Float = 100f,
     val output: String = "BT.709 SDR",
     val trimStartMs: Long = 0L,
-    val trimEndMs: Long = 0L
+    val trimEndMs: Long = 0L,
+    val speed: Float = 1f
 )
 
 private fun sessionKey(videoUri: String): String =
@@ -437,7 +439,8 @@ internal fun loadSession(context: Context, videoUri: String): EditSession? {
             techIntensity = o.optDouble("techIntensity", 100.0).toFloat(),
             output = o.optString("output").ifEmpty { "BT.709 SDR" },
             trimStartMs = o.optLong("trimStartMs", 0L),
-            trimEndMs = o.optLong("trimEndMs", 0L)
+            trimEndMs = o.optLong("trimEndMs", 0L),
+            speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f)
         )
     } catch (e: Exception) {
         null
@@ -459,7 +462,8 @@ private fun saveSession(
     techIntensity: Float = 100f,
     output: String = "BT.709 SDR",
     trimStartMs: Long = 0L,
-    trimEndMs: Long = 0L
+    trimEndMs: Long = 0L,
+    speed: Float = 1f
 ) {
     val o = JSONObject()
     o.put("exposure", grade.exposure.toDouble())
@@ -530,6 +534,7 @@ private fun saveSession(
     o.put("output", output)
     o.put("trimStartMs", trimStartMs)
     o.put("trimEndMs", trimEndMs)
+    o.put("speed", speed.toDouble())
     sessionPrefs(context).edit()
         .putString(sessionKey(videoUri), o.toString())
         .apply()
@@ -1725,7 +1730,9 @@ private fun PlaybackControls(
     player: ExoPlayer,
     trimStartMs: Long = 0L,
     trimEndMs: Long = 0L,
-    onTrimChange: (Long, Long) -> Unit = { _, _ -> }
+    onTrimChange: (Long, Long) -> Unit = { _, _ -> },
+    speed: Float = 1f,
+    onSpeedChange: (Float) -> Unit = {}
 ) {
     var isPlaying by remember(player) { mutableStateOf(false) }
     var positionMs by remember(player) { mutableStateOf(0L) }
@@ -1733,7 +1740,11 @@ private fun PlaybackControls(
     var scrubPos by remember(player) { mutableStateOf<Float?>(null) }
     var fps by remember(player) { mutableStateOf(0f) }
 
-    LaunchedEffect(player) {
+    LaunchedEffect(player, speed) {
+        player.playbackParameters = PlaybackParameters(speed)
+    }
+
+    LaunchedEffect(player, trimStartMs, trimEndMs) {
         while (true) {
             positionMs = player.currentPosition
             val d = player.duration
@@ -1807,6 +1818,16 @@ private fun PlaybackControls(
             endMs = trimEndMs,
             onChange = onTrimChange
         )
+        Box(modifier = Modifier.padding(horizontal = 16.dp)) {
+            SliderRow(
+                label = "Speed",
+                value = speed,
+                valueRange = 0.25f..2f,
+                resetValue = 1f,
+                format = { "%.2fx".format(it) },
+                onValueChange = onSpeedChange
+            )
+        }
     }
 }
 
@@ -3083,6 +3104,9 @@ private fun EditorScreen(
     val trimEndState = remember(target.uri) {
         mutableStateOf(initialSession?.trimEndMs ?: 0L)
     }
+    val speedState = remember(target.uri) {
+        mutableStateOf(initialSession?.speed?.coerceIn(0.25f, 2f) ?: 1f)
+    }
     var techLutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.techLutUri?.let { Uri.parse(it) })
     }
@@ -3192,6 +3216,7 @@ private fun EditorScreen(
     val initialTechIntensitySnapshot = techIntensityState.value
     val initialTrimStartSnapshot = trimStartState.value
     val initialTrimEndSnapshot = trimEndState.value
+    val initialSpeedSnapshot = speedState.value
     val initialOutputSnapshot = outputProfile
     val initialLutUriString = initialSession?.lutUri
     val initialTechLutUriString = initialSession?.techLutUri
@@ -3204,6 +3229,7 @@ private fun EditorScreen(
             techIntensityState.value != initialTechIntensitySnapshot ||
             trimStartState.value != initialTrimStartSnapshot ||
             trimEndState.value != initialTrimEndSnapshot ||
+            speedState.value != initialSpeedSnapshot ||
             outputProfile != initialOutputSnapshot ||
             lutUri?.toString() != initialLutUriString ||
             techLutUri?.toString() != initialTechLutUriString
@@ -3216,7 +3242,8 @@ private fun EditorScreen(
                 techIntensity = techIntensityState.value,
                 output = outputProfile,
                 trimStartMs = trimStartState.value,
-                trimEndMs = trimEndState.value
+                trimEndMs = trimEndState.value,
+                speed = speedState.value
             )
         }
     }
@@ -3269,7 +3296,8 @@ private fun EditorScreen(
                     context, target.uri.toString(), gradeState.value, curvesState.value,
                     cropState.value, hslState.value, colorGradeState.value, uri, lutName,
                     trimStartMs = trimStartState.value,
-                    trimEndMs = trimEndState.value
+                    trimEndMs = trimEndState.value,
+                    speed = speedState.value
                 )
             }
         }
@@ -3665,6 +3693,11 @@ private fun EditorScreen(
                     trimStartState.value = s
                     trimEndState.value = e
                     maybeSaveSession(gradeState.value, curvesState.value)
+                },
+                speed = speedState.value,
+                onSpeedChange = { v ->
+                    speedState.value = v
+                    maybeSaveSession(gradeState.value, curvesState.value)
                 }
             )
 
@@ -3913,7 +3946,7 @@ private fun EditorScreen(
                     context, target.uri, target.name, fileName,
                     exportCodec, outputProfile, exportQuality, exportResolution,
                     frameRateLabel, includeAudio, bitrate,
-                    trimStartState.value, trimEndState.value,
+                    trimStartState.value, trimEndState.value, speedState.value,
                     captureExportSnapshot()
                 )
             },
@@ -5169,6 +5202,31 @@ private fun ExportJobCard(job: ExportJobState) {
                         }
                     }
                     ExportStatus.DONE -> {
+                        TextButton(
+                            onClick = {
+                                val dest = job.destUri
+                                if (dest != null) {
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "video/mp4"
+                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(dest))
+                                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                    }
+                                    try {
+                                        context.startActivity(
+                                            Intent.createChooser(intent, "Share export")
+                                        )
+                                    } catch (e: Exception) {
+                                        Toast.makeText(
+                                            context,
+                                            "No app found to share this export.",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    }
+                                }
+                            }
+                        ) {
+                            Text("Share")
+                        }
                         TextButton(
                             onClick = {
                                 val dest = job.destUri

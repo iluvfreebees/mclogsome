@@ -57,6 +57,7 @@ class ExportJobState(
     val bitrate: Int,
     val trimStartMs: Long,
     val trimEndMs: Long,
+    val speed: Float,
     val createdAt: Long
 ) {
     var status by mutableStateOf(ExportStatus.QUEUED)
@@ -251,6 +252,7 @@ object ExportEngine {
         bitrate: Int,
         trimStartMs: Long,
         trimEndMs: Long,
+        speed: Float,
         snapshot: GradeExportSnapshot
     ): ExportJobState {
         init(context)
@@ -268,6 +270,7 @@ object ExportEngine {
             bitrate = bitrate,
             trimStartMs = trimStartMs,
             trimEndMs = trimEndMs,
+            speed = speed.coerceIn(0.25f, 2f),
             createdAt = System.currentTimeMillis()
         )
         snapshots[job.id] = snapshot
@@ -343,7 +346,10 @@ object ExportEngine {
                 estimateBitrate(probe, job.codec, job.quality, job.resolution)
             }
             val outFps = job.frameRateLabel.toIntOrNull()?.toFloat() ?: probe.fps
-            val totalFrames = ((probe.durationMs / 1000f) * outFps).toInt()
+            val clipDurationMs = (if (job.trimEndMs > 0) job.trimEndMs else probe.durationMs) -
+                job.trimStartMs
+            val totalFrames = ((clipDurationMs.coerceAtLeast(0) / 1000f) *
+                outFps / job.speed.coerceIn(0.25f, 2f)).toInt()
             job.framesTotal = totalFrames
             job.framesDone = 0
             job.renderFps = 0f
@@ -353,7 +359,7 @@ object ExportEngine {
             val ok = exportVideo(
                 context, Uri.parse(job.videoUri), temp, snapshot, mime, bitrate,
                 job.frameRateLabel.toIntOrNull(), !job.includeAudio,
-                job.trimStartMs, job.trimEndMs
+                job.trimStartMs, job.trimEndMs, job.speed
             ) { p ->
                 job.progress = p
                 if (totalFrames > 0) {
@@ -457,6 +463,7 @@ object ExportEngine {
         removeAudio: Boolean,
         clipStartMs: Long,
         clipEndMs: Long,
+        speed: Float,
         onProgress: (Int) -> Unit
     ): Boolean {
         if (output.exists()) output.delete()
@@ -472,8 +479,25 @@ object ExportEngine {
             mediaItemBuilder.setClippingConfiguration(clipBuilder.build())
         }
         val mediaItem = mediaItemBuilder.build()
+        val effects = if (speed < 0.99f || speed > 1.01f) {
+            val speedProvider = object : androidx.media3.common.audio.SpeedProvider {
+                override fun getSpeed(presentationTimeUs: Long): Float = speed
+                override fun getNextSpeedChangeTimeUs(
+                    presentationTimeUs: Long
+                ): Long = Long.MAX_VALUE / 4
+            }
+            val speedPair = Effects.createExperimentalSpeedChangingEffect(speedProvider)
+            val audioProcessor = speedPair.first
+            val speedEffect = speedPair.second
+            Effects(
+                listOf(audioProcessor),
+                listOf(GradeExportEffect(snapshot), speedEffect)
+            )
+        } else {
+            Effects(emptyList(), listOf(GradeExportEffect(snapshot)))
+        }
         val itemBuilder = EditedMediaItem.Builder(mediaItem)
-            .setEffects(Effects(emptyList(), listOf(GradeExportEffect(snapshot))))
+            .setEffects(effects)
             .setRemoveAudio(removeAudio)
         if (frameRate != null && frameRate > 0) {
             itemBuilder.setFrameRate(frameRate)
@@ -608,6 +632,7 @@ object ExportEngine {
             o.put("bitrate", job.bitrate)
             o.put("trimStartMs", job.trimStartMs)
             o.put("trimEndMs", job.trimEndMs)
+            o.put("speed", job.speed.toDouble())
             o.put("createdAt", job.createdAt)
             o.put("status", job.status.name)
             o.put("progress", job.progress)
@@ -642,6 +667,7 @@ object ExportEngine {
                     bitrate = o.optInt("bitrate", 0),
                     trimStartMs = o.optLong("trimStartMs", 0L),
                     trimEndMs = o.optLong("trimEndMs", 0L),
+                    speed = o.optDouble("speed", 1.0).toFloat().coerceIn(0.25f, 2f),
                     createdAt = o.optLong("createdAt", 0L)
                 ).apply {
                     status = runCatching {

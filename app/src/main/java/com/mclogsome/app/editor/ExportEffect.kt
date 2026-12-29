@@ -243,7 +243,9 @@ private class GradeExportShaderProgram(
 
         // Refresh the previous-frame store with this frame's raw input
         // for the next frame's temporal denoise.
-        if (copyProgram != 0 && prevFboId[0] != 0 && prevAllocW > 0) {
+        if (copyProgram != 0 && prevFboId[0] != 0 && prevAllocW > 0 &&
+            (snapshot.uniforms.denoise > 0.5f || snapshot.uniforms.colorDenoise > 0.5f)
+        ) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
             GLES20.glViewport(0, 0, prevAllocW, prevAllocH)
             GLES20.glUseProgram(copyProgram)

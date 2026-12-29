@@ -445,7 +445,9 @@ class GradeRenderer(
 
         // Refresh the previous-frame store with this frame's raw input
         // (display-oriented, same transform the grade pass samples).
-        if (copyProgram != 0 && prevWidth > 0 && prevFboId[0] != 0) {
+        if (copyProgram != 0 && prevWidth > 0 && prevFboId[0] != 0 &&
+            (u.denoise > 0.5f || u.colorDenoise > 0.5f)
+        ) {
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, prevFboId[0])
             GLES20.glViewport(0, 0, prevWidth, prevHeight)
             GLES20.glUseProgram(copyProgram)
