@@ -2004,7 +2004,8 @@ private fun PlaybackControls(
     player: ExoPlayer,
     trimStartMs: Long = 0L,
     trimEndMs: Long = 0L,
-    speed: Float = 1f
+    speed: Float = 1f,
+    onSeeked: () -> Unit = {}
 ) {
     var isPlaying by remember(player) { mutableStateOf(false) }
     var positionMs by remember(player) { mutableStateOf(0L) }
@@ -2030,6 +2031,7 @@ private fun PlaybackControls(
                 (positionMs >= endBound || positionMs < trimStartMs)
             ) {
                 player.seekTo(trimStartMs)
+                onSeeked()
             }
             delay(100)
         }
@@ -2070,6 +2072,7 @@ private fun PlaybackControls(
             onValueChange = { scrubPos = it },
             onGestureEnd = { endValue ->
                 player.seekTo(endValue.toLong())
+                onSeeked()
                 scrubPos = null
             },
             modifier = Modifier.weight(1f)
@@ -3809,20 +3812,10 @@ private fun EditorScreen(
                 glViewHolder[0]?.requestRender()
             }
     }
-    LaunchedEffect(target.uri) {
-        if (proxyStarted) return@LaunchedEffect
-        val file = proxyFileFor(context, target.uri)
-        if (file.exists()) {
-            proxyStarted = true
-            return@LaunchedEffect
-        }
-        proxyStarted = true
-        proxyProgress = 0
-        val ok = generateProxy(context, target.uri, file) { p -> proxyProgress = p }
-        if (!ok) file.delete()
-        AppLog.add("proxy cache ${if (ok) "built" else "failed"} for ${target.name}")
-        proxyProgress = null
-    }
+    // Proxy generation intentionally not run here: preview always plays
+    // the full-res source now, so building a proxy would just compete
+    // with grading for CPU/encoder. generateProxy() stays for the
+    // future timeline scrubbing path.
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -4085,7 +4078,11 @@ private fun EditorScreen(
                 player = player,
                 trimStartMs = trimStartState.value,
                 trimEndMs = trimEndState.value,
-                speed = speedState.value
+                speed = speedState.value,
+                onSeeked = {
+                    renderer.invalidatePrev()
+                    glViewHolder[0]?.requestRender()
+                }
             )
 
             // Drag handle: drag down to collapse back to the big video,

@@ -156,6 +156,11 @@ class GradeRenderer(
     private var hasTechLut: Boolean = false
     private val transformMatrix = FloatArray(16)
 
+    /** Drop the temporal-denoise previous frame (e.g. after a seek). */
+    fun invalidatePrev() {
+        hasPrevFrame = false
+    }
+
     fun setCurves(bytes: ByteArray) {
         curveBytes = bytes
         curveDirty = true
@@ -1128,7 +1133,7 @@ class GradeRenderer(
                         vec3 blended = curYcc;
                         if (uDenoise > 0.5) {
                             float tw = clamp(uDenoise / 100.0, 0.0, 1.0) *
-                                0.85 * (1.0 - motionL);
+                                0.5 * (1.0 - motionL);
                             blended.x = mix(blended.x, prevYcc.x, tw);
                         }
                         if (uColorDenoise > 0.5) {
