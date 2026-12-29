@@ -3297,7 +3297,8 @@ private fun EditorScreen(
     var proxyProgress by remember { mutableStateOf<Int?>(null) }
     var proxyStarted by remember(target.uri) { mutableStateOf(false) }
     var proxyReady by remember(target.uri) { mutableStateOf(false) }
-    val backdropColors = listOf(Color.Black, Color.White, Color(0xFF2A2A2A))
+    // Letterbox stays grey (triple-tap cycles a 1-entry list = no-op).
+    val backdropColors = listOf(Color(0xFF2A2A2A))
     var lutUri by remember(target.uri) {
         mutableStateOf<Uri?>(initialSession?.lutUri?.let { Uri.parse(it) })
     }
@@ -3813,30 +3814,22 @@ private fun EditorScreen(
                                 var lastTapEndMs = 0L
                                 awaitPointerEventScope {
                                     while (true) {
-                                        val down = awaitPointerEvent(PointerEventPass.Main)
-                                            .changes.firstOrNull { it.changedToDown() } ?: continue
-                                        val now = down.uptimeMillis
-                                        if (now - lastTapEndMs > 450) tapCount = 0
-                                        tapCount++
-                                        if (tapCount >= 3) {
+                                        val downEvent = awaitPointerEvent(PointerEventPass.Main)
+                                        val down = downEvent.changes
+                                            .firstOrNull { it.changedToDown() } ?: continue
+                                        if (downEvent.changes.count { it.pressed } > 1) {
+                                            // Multi-touch (pinch): never counts as a tap.
                                             tapCount = 0
-                                            backdropIndex = (backdropIndex + 1) % backdropColors.size
-                                            hapticFeedback.performHapticFeedback(
-                                                HapticFeedbackType.TextHandleMove
-                                            )
-                                            down.consume()
-                                            while (true) {
-                                                val e = awaitPointerEvent(PointerEventPass.Main)
-                                                val c = e.changes.firstOrNull { it.id == down.id }
-                                                if (c == null || !c.pressed) break
-                                                c.consume()
-                                            }
                                             continue
                                         }
+                                        var maxPointers = 1
                                         var releasedAt = down.uptimeMillis
                                         val releasedEarly = withTimeoutOrNull(500) {
                                             while (true) {
                                                 val e = awaitPointerEvent(PointerEventPass.Main)
+                                                if (e.changes.count { it.pressed } > 1) {
+                                                    maxPointers = 2
+                                                }
                                                 val c = e.changes.firstOrNull { it.id == down.id }
                                                 if (c == null || !c.pressed) {
                                                     releasedAt = c?.uptimeMillis ?: down.uptimeMillis
@@ -3845,12 +3838,20 @@ private fun EditorScreen(
                                             }
                                         }
                                         if (releasedEarly == null) {
-                                            hapticFeedback.performHapticFeedback(
-                                                HapticFeedbackType.LongPress
-                                            )
-                                            showOriginal = true
+                                            // Held 0.5s: peek the original, unless a
+                                            // second finger joined (pinch in progress).
+                                            if (maxPointers == 1) {
+                                                hapticFeedback.performHapticFeedback(
+                                                    HapticFeedbackType.LongPress
+                                                )
+                                                showOriginal = true
+                                            }
                                             while (true) {
                                                 val e = awaitPointerEvent(PointerEventPass.Main)
+                                                if (e.changes.count { it.pressed } > 1) {
+                                                    maxPointers = 2
+                                                    showOriginal = false
+                                                }
                                                 val c = e.changes.firstOrNull { it.id == down.id }
                                                 if (c == null || !c.pressed) {
                                                     releasedAt = c?.uptimeMillis ?: releasedAt
@@ -3858,6 +3859,25 @@ private fun EditorScreen(
                                                 }
                                             }
                                             showOriginal = false
+                                            tapCount = 0
+                                        } else if (
+                                            maxPointers == 1 &&
+                                            releasedAt - down.uptimeMillis < 300
+                                        ) {
+                                            // Quick single-pointer tap, counted on
+                                            // release so pinches never qualify.
+                                            if (releasedAt - lastTapEndMs > 450) tapCount = 0
+                                            tapCount++
+                                            if (tapCount >= 3) {
+                                                tapCount = 0
+                                                backdropIndex =
+                                                    (backdropIndex + 1) % backdropColors.size
+                                                hapticFeedback.performHapticFeedback(
+                                                    HapticFeedbackType.TextHandleMove
+                                                )
+                                            }
+                                        } else {
+                                            tapCount = 0
                                         }
                                         lastTapEndMs = releasedAt
                                     }
