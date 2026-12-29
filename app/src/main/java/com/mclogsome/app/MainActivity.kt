@@ -306,6 +306,61 @@ private fun setShaderCacheEnabled(context: Context, enabled: Boolean) {
     appPrefs(context).edit().putBoolean("shader_cache", enabled).apply()
 }
 
+// LOG videos repository: folders scanned for the home library. Entries are
+// SAF tree-URI strings, plus a sentinel for the default MotionCam folder.
+private const val DEFAULT_LOG_REPO = "default:DCIM/MotionCam"
+
+private fun loadLogRepoFolders(context: Context): List<String> {
+    val raw = appPrefs(context).getString("log_repo_folders", null)
+        ?: return listOf(DEFAULT_LOG_REPO)
+    return try {
+        val arr = org.json.JSONArray(raw)
+        (0 until arr.length()).map { arr.optString(it) }.filter { it.isNotBlank() }
+    } catch (e: Exception) {
+        listOf(DEFAULT_LOG_REPO)
+    }
+}
+
+private fun saveLogRepoFolders(context: Context, folders: List<String>) {
+    appPrefs(context).edit()
+        .putString("log_repo_folders", org.json.JSONArray(folders).toString())
+        .apply()
+}
+
+private fun treeUriMediaStorePrefix(uriString: String): Pair<String, String>? =
+    runCatching {
+        val uri = Uri.parse(uriString)
+        val docId = DocumentsContract.getTreeDocumentId(uri)
+        val volume = docId.substringBefore(':')
+        val path = docId.substringAfter(':', "").trimEnd('/')
+        val volumeName = if (volume == "primary") "external_primary" else volume
+        volumeName to "$path/"
+    }.getOrNull()
+
+/** (volumeName, relativePathPrefix) pairs the library is filtered to. */
+private fun logLibraryPrefixes(context: Context): List<Pair<String, String>> {
+    val prefixes = mutableListOf<Pair<String, String>>()
+    loadLogRepoFolders(context).forEach { entry ->
+        if (entry == DEFAULT_LOG_REPO) {
+            prefixes.add("external_primary" to "DCIM/MotionCam/")
+        } else {
+            treeUriMediaStorePrefix(entry)?.let { prefixes.add(it) }
+        }
+    }
+    // Edited exports always show up too.
+    prefixes.add("external_primary" to "Movies/McLogsome/")
+    loadExportFolderUri(context)?.let { treeUriMediaStorePrefix(it.toString()) }
+        ?.let { prefixes.add(it) }
+    return prefixes
+}
+
+private fun logRepoDisplayName(context: Context, entry: String): String =
+    if (entry == DEFAULT_LOG_REPO) {
+        "DCIM/MotionCam"
+    } else {
+        treeDisplayName(Uri.parse(entry))
+    }
+
 private fun loadFavorites(context: Context): Set<String> =
     appPrefs(context).getStringSet("lut_favorites", emptySet()).orEmpty()
 
@@ -804,7 +859,9 @@ private fun loadVideos(context: Context): List<VideoItem> {
         MediaStore.Video.Media.WIDTH,
         MediaStore.Video.Media.HEIGHT,
         MediaStore.Video.Media.SIZE,
-        MediaStore.Video.Media.MIME_TYPE
+        MediaStore.Video.Media.MIME_TYPE,
+        MediaStore.Video.Media.RELATIVE_PATH,
+        MediaStore.Video.Media.VOLUME_NAME
     )
     val sortOrder = "${MediaStore.Video.Media.DATE_ADDED} DESC"
     context.contentResolver.query(
@@ -821,11 +878,36 @@ private fun loadVideos(context: Context): List<VideoItem> {
         val heightColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.HEIGHT)
         val sizeColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.SIZE)
         val mimeColumn = cursor.getColumnIndexOrThrow(MediaStore.Video.Media.MIME_TYPE)
+        val relPathColumn = cursor.getColumnIndex(MediaStore.Video.Media.RELATIVE_PATH)
+        val volumeColumn = cursor.getColumnIndex(MediaStore.Video.Media.VOLUME_NAME)
+        val libraryPrefixes = logLibraryPrefixes(context)
         while (cursor.moveToNext()) {
             val id = cursor.getLong(idColumn)
+            val itemUri = ContentUris.withAppendedId(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id
+            )
+            // Home shows LOG repository videos, exports, and anything
+            // already edited (has a saved session) — nothing else.
+            val relPath = if (relPathColumn >= 0) {
+                cursor.getString(relPathColumn) ?: ""
+            } else {
+                ""
+            }
+            val volumeName = if (volumeColumn >= 0) {
+                cursor.getString(volumeColumn) ?: ""
+            } else {
+                ""
+            }
+            val inRepository = libraryPrefixes.any { (volume, prefix) ->
+                (volumeName.isEmpty() || volumeName == volume) &&
+                    relPath.startsWith(prefix)
+            }
+            if (!inRepository && !hasSession(context, itemUri.toString())) {
+                continue
+            }
             videos += VideoItem(
                 id = id,
-                uri = ContentUris.withAppendedId(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, id),
+                uri = itemUri,
                 name = cursor.getString(nameColumn) ?: "Video",
                 durationMs = cursor.getLong(durationColumn),
                 width = cursor.getInt(widthColumn),
@@ -1103,6 +1185,8 @@ private fun LibraryScreen(
     onOpen: (EditorTarget) -> Unit
 ) {
     var homeInfo by remember { mutableStateOf<String?>(null) }
+    val context = LocalContext.current
+    val repoCount = remember(context) { loadLogRepoFolders(context).size }
     val info = homeInfo
     if (info != null) {
         AlertDialog(
@@ -1233,7 +1317,7 @@ private fun LibraryScreen(
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
-                            text = "No videos found on this phone yet. Record a clip, or import one with the + button.",
+                            text = "No LOG videos found yet. Point McLogsome at your MotionCam folder in Settings (gear icon \u2192 LOG Videos Repository), record a clip, or import one with the + button.",
                             style = MaterialTheme.typography.bodyLarge,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -1264,7 +1348,7 @@ private fun LibraryScreen(
                                 modifier = Modifier.size(20.dp)
                             )
                             Text(
-                                text = "LOG: 1 \u2022 ",
+                                text = "LOG: $repoCount \u2022 ",
                                 style = MaterialTheme.typography.bodyMedium,
                                 modifier = Modifier.padding(start = 8.dp)
                             )
@@ -4895,6 +4979,7 @@ private fun SettingsScreen(onBack: () -> Unit) {
     var techFolders by remember { mutableStateOf(loadTechLutFolders(context)) }
     var exportFolderUri by remember { mutableStateOf(loadExportFolderUri(context)) }
     var manualQueueOn by remember { mutableStateOf(manualQueueEnabled(context)) }
+    var logRepos by remember { mutableStateOf(loadLogRepoFolders(context)) }
     var shaderCacheOn by remember { mutableStateOf(shaderCacheEnabled(context)) }
     var proxyUsage by remember { mutableStateOf(cacheDirUsage(proxyDir(context))) }
     var logCount by remember { mutableStateOf(AppLog.snapshot().size) }
@@ -4936,6 +5021,26 @@ private fun SettingsScreen(onBack: () -> Unit) {
             if (uri !in techFolders) {
                 techFolders = techFolders + uri
                 saveTechLutFolders(context, techFolders)
+            }
+        }
+    }
+
+    val logRepoLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // Session grant still applies right now.
+            }
+            val entry = uri.toString()
+            if (entry !in logRepos) {
+                logRepos = logRepos + entry
+                saveLogRepoFolders(context, logRepos)
             }
         }
     }
@@ -5186,6 +5291,104 @@ private fun SettingsScreen(onBack: () -> Unit) {
                             logCount = AppLog.snapshot().size
                         }
                     )
+                }
+            }
+
+            Text(
+                text = "Media Repositories",
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                modifier = Modifier.padding(top = 32.dp)
+            )
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(24.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 12.dp)
+            ) {
+                Column(modifier = Modifier.padding(vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            painter = painterResource(R.drawable.ic_settings_folder),
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(26.dp)
+                        )
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .padding(start = 14.dp, end = 12.dp)
+                        ) {
+                            Text(
+                                text = "LOG Videos Repository",
+                                style = MaterialTheme.typography.bodyLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Text(
+                                text = "${logRepos.size} active folder(s) — only these (plus your exports and edited clips) show on the home screen",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(top = 2.dp)
+                            )
+                        }
+                        TextButton(onClick = { logRepoLauncher.launch(null) }) {
+                            Text("Add Folder")
+                        }
+                    }
+                    logRepos.forEach { entry ->
+                        Row(
+                            modifier = Modifier.padding(
+                                start = 16.dp, end = 8.dp, top = 6.dp, bottom = 6.dp
+                            ),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .padding(start = 40.dp, end = 8.dp)
+                            ) {
+                                Text(
+                                    text = logRepoDisplayName(context, entry),
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "Shown in main gallery",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(top = 2.dp)
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    logRepos = logRepos - entry
+                                    saveLogRepoFolders(context, logRepos)
+                                }
+                            ) {
+                                Text(
+                                    text = "Remove",
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
+                    if (logRepos.isEmpty()) {
+                        TextButton(
+                            onClick = {
+                                logRepos = listOf(DEFAULT_LOG_REPO)
+                                saveLogRepoFolders(context, logRepos)
+                            },
+                            modifier = Modifier.padding(start = 12.dp)
+                        ) {
+                            Text("Restore default (DCIM/MotionCam)")
+                        }
+                    }
                 }
             }
 
@@ -6383,8 +6586,8 @@ private fun McLogsomeApp() {
         }
     }
 
-    LaunchedEffect(granted) {
-        if (granted) {
+    LaunchedEffect(granted, showSettings) {
+        if (granted && !showSettings) {
             loading = true
             videos = withContext(Dispatchers.IO) { loadVideos(context) }
             loading = false
