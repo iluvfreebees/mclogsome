@@ -999,10 +999,10 @@ private fun AuroraWavesBackground(
     modifier: Modifier = Modifier,
     phase: Float = 0f,
     gradientColors: List<Color> = listOf(
-        Color(0xFF0E7C86),
-        Color(0xFF175E6E),
-        Color(0xFF4E2A6E),
-        Color(0xFF6E1E56)
+        Color(0xFF126E6E),
+        Color(0xFF265F71),
+        Color(0xFF423266),
+        Color(0xFF5C2462)
     ),
     alphaScale: Float = 1f
 ) {
@@ -1023,7 +1023,7 @@ private fun AuroraWavesBackground(
                 val u = x / w
                 val twoPi = 2f * PI.toFloat()
                 val main = sin(u * ribbon.wavelengthCycles * twoPi + phase)
-                val fine = sin(u * ribbon.wavelengthCycles * 2.7f * twoPi + phase * 1.7f)
+                val fine = sin(u * ribbon.wavelengthCycles * 2.7f * twoPi + phase * 2f)
                 return h * ribbon.y + h * ribbon.amplitude * (main * 0.72f + fine * 0.28f)
             }
             fun ribbonPath(growPx: Float): Path {
@@ -1077,7 +1077,16 @@ private fun AuroraWavesBackground(
  * the export options stay put.
  */
 @Composable
-private fun AnimatedAuroraWavesBackground(modifier: Modifier = Modifier) {
+private fun AnimatedAuroraWavesBackground(
+    modifier: Modifier = Modifier,
+    gradientColors: List<Color> = listOf(
+        Color(0xFF2563EB),
+        Color(0xFF1D4ED8),
+        Color(0xFF7C3AED),
+        Color(0xFFDC2626)
+    ),
+    alphaScale: Float = 1.35f
+) {
     val transition = rememberInfiniteTransition(label = "exportAuroraWaves")
     val phase by transition.animateFloat(
         initialValue = 0f,
@@ -1091,13 +1100,8 @@ private fun AnimatedAuroraWavesBackground(modifier: Modifier = Modifier) {
     AuroraWavesBackground(
         modifier = modifier,
         phase = phase,
-        gradientColors = listOf(
-            Color(0xFF2563EB),
-            Color(0xFF1D4ED8),
-            Color(0xFF7C3AED),
-            Color(0xFFDC2626)
-        ),
-        alphaScale = 1.35f
+        gradientColors = gradientColors,
+        alphaScale = alphaScale
     )
 }
 
@@ -1240,10 +1244,17 @@ private fun LibraryScreen(
         }
     ) { innerPadding ->
         Box(modifier = Modifier.fillMaxSize()) {
-            AuroraWavesBackground(
+            AnimatedAuroraWavesBackground(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(innerPadding)
+                    .padding(innerPadding),
+                gradientColors = listOf(
+                    Color(0xFF126E6E),
+                    Color(0xFF265F71),
+                    Color(0xFF423266),
+                    Color(0xFF5C2462)
+                ),
+                alphaScale = 1.1f
             )
         when {
             !granted -> {
