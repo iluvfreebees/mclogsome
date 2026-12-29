@@ -4114,7 +4114,8 @@ private fun EditorScreen(
     }
 
     val currentExportJob = ExportEngine.jobs.firstOrNull {
-        it.videoUri == target.uri.toString() &&
+        it.kind == "single" &&
+            it.videoUri == target.uri.toString() &&
             (it.status == ExportStatus.QUEUED || it.status == ExportStatus.RENDERING)
     }
     if (showExportPage) {

@@ -26,7 +26,13 @@ paywall. Everything stays on your phone.
 - **Denoise that works in preview and export**: temporal previous-frame
   blend plus spatial bilateral luma and a dedicated chroma-noise pass
 - Single-clip **trim** with dual handles — playback loops inside the trim
-  and exports bake it in
+  and exports bake it in. Playback **speed** 0.25x–2x in the editor,
+  baked into exports too
+- **Timeline**: stitch clips in order, reorder, split at midpoint, trim
+  and speed-ramp each clip, add looping background music (Opus/MP3/FLAC),
+  and export the whole thing with every clip's saved grade baked in
+- **Text overlays**: caption text/size/position, live over the preview,
+  burned into exports
 - Custom aspect ratios — presets (3:4, 4:3, 16:9, 9:16, 1:1, 2.39:1) plus
   your own, with Fit / Fill / manual pan-and-zoom reframing for open-gate
   footage
@@ -40,9 +46,10 @@ paywall. Everything stays on your phone.
 
 ## Status
 
-v0.1.0 is the first public build. On the roadmap: multi-clip timeline
-(stitch, split, text overlays, speed, music), 10-bit HEVC export and real
-HDR output transforms. See [TODO.md](TODO.md).
+v0.2.0 adds the timeline (stitch, split, per-clip trim/speed, background
+music), text overlays and the quality pass (denoise rework, anti-banding
+dither, VBR exports). On the roadmap: 10-bit HEVC export and real HDR
+output transforms. See [TODO.md](TODO.md).
 
 ## Install
 
